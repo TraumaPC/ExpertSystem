@@ -1,4 +1,4 @@
-"""Выполнение анализа КТ в отдельном потоке (без зависания интерфейса)."""
+﻿"""Выполнение анализа КТ в отдельном потоке (без заморозки интерфейса)."""
 from __future__ import annotations
 
 from pathlib import Path
@@ -12,11 +12,7 @@ from .preprocess import prepare_case
 
 
 class AnalysisWorker(QThread):
-    """Однократный запуск предобработки и инференса DeepLung DPN-26.
-
-    Повторный параллельный запуск не предусмотрен: интерфейс отключает кнопки
-    на время работы потока. Отмена не реализована, поэтому кнопки отмены нет.
-    """
+    """Фоновый запуск предобработки и инференса DeepLung DPN-26."""
 
     progress = Signal(str, int)  # сообщение, процент (0..100)
     finished_ok = Signal(object, object, object, object)  # case, detections, run_info, artifacts_meta
@@ -27,10 +23,12 @@ class AnalysisWorker(QThread):
         source_path: str | Path,
         inference_params: dict[str, Any],
         device: str = "auto",
+        selected_mhd: str | Path | None = None,
         parent=None,
     ) -> None:
         super().__init__(parent)
         self.source_path = Path(source_path)
+        self.selected_mhd = Path(selected_mhd) if selected_mhd else None
         self.inference_params = dict(inference_params)
         self.device = device
 
@@ -40,17 +38,18 @@ class AnalysisWorker(QThread):
             artifacts = load_deeplung(device=self.device)
 
             self.progress.emit("Чтение и предобработка КТ…", 30)
-            case = prepare_case(self.source_path)
+            case = prepare_case(self.source_path, selected_mhd=self.selected_mhd)
 
             seg = (case.meta.get("segmentation") or {})
             if seg.get("fallback"):
                 self.progress.emit(
-                    "Предобработка: официальная маска лёгких не найдена, использована резервная сегментация.", 45
+                    "Предобработка: официальная маска лёгких не найдена, используется резервная сегментация.",
+                    45,
                 )
             else:
                 self.progress.emit("Предобработка КТ завершена.", 45)
 
-            self.progress.emit("Инференс DPN-26 (может занять 1–3 минуты на ЦП)…", 60)
+            self.progress.emit("Инференс DPN-26 (может занять 1–3 минуты на CPU)…", 60)
             params = {**DEFAULT_INFERENCE, **self.inference_params}
             detections, run_info = run_inference(
                 artifacts,
@@ -66,5 +65,5 @@ class AnalysisWorker(QThread):
             )
             self.progress.emit("Анализ завершён.", 100)
             self.finished_ok.emit(case, detections, run_info, artifacts.checkpoint_meta)
-        except Exception as exc:  # noqa: BLE001 - сообщаем пользователю понятную ошибку
+        except Exception as exc:  # noqa: BLE001
             self.failed.emit(f"{type(exc).__name__}: {exc}")

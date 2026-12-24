@@ -158,6 +158,7 @@ def render_slice_pixmap(
     width: float = DEFAULT_LUNG_WINDOW_WIDTH,
     target_width: int = 600,
     target_height: int = 600,
+    show_markers: bool = True,
 ) -> tuple[QPixmap, list[Marker]]:
     """Сформировать QPixmap среза в лёгочном окне с отметками кандидатов."""
     slice_hu = plane_slice_2d(volume_zyx, plane, index)
@@ -185,6 +186,8 @@ def render_slice_pixmap(
     markers: list[Marker] = []
 
     for cand in candidates:
+        if not show_markers:
+            continue
         if not candidate_intersects_slice(cand, meta, plane, index, shape):
             continue
         status = str(cand.get("review_status", "pending"))

@@ -90,7 +90,8 @@ C:\Users\peace\AppData\Local\Diplom\luna\subset9\1.3.6.1.4.1.14519.5.2.1.6279.60
 
 ```powershell
 python tests\test_fleischner.py        # 24 кейса правил (18 из LNDB fixture + границы/ограничения)
-python tests\test_desktop.py           # .mhd/.raw/.zraw, координаты, HU-окно, метки, UI, PDF (30 проверок)
+python tests\test_desktop.py           # .mhd/.raw/.zraw, координаты, HU-окно, метки, UI, PDF
+python tests\test_new_features.py     # выбор raw/zraw+mhd, тема/настройки, полноэкранный просмотр (точечные проверки)
 python tests\compare_deeplung_adapter.py  # адаптер == прямой DeepLung на кэше
 python tests\smoke_report.py           # PDF с кириллицей
 python tests\test_e2e_desktop.py       # сквозной прогон .mhd -> AnalysisWorker -> UI -> сверка с DeepLung -> PDF

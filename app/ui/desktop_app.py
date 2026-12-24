@@ -9,12 +9,14 @@ from typing import Any
 import numpy as np
 import pandas as pd
 import SimpleITK as sitk
-from PySide6.QtCore import Qt, Signal
-from PySide6.QtGui import QColor, QPainter, QPen
+from PySide6.QtCore import QSettings, Qt, Signal
+from PySide6.QtGui import QColor, QKeySequence, QPainter, QPen, QShortcut
 from PySide6.QtWidgets import (
     QApplication,
     QCheckBox,
     QComboBox,
+    QDialog,
+    QDialogButtonBox,
     QDoubleSpinBox,
     QFileDialog,
     QFormLayout,
@@ -22,6 +24,7 @@ from PySide6.QtWidgets import (
     QGridLayout,
     QGroupBox,
     QHBoxLayout,
+    QInputDialog,
     QLabel,
     QLineEdit,
     QMainWindow,
@@ -37,6 +40,7 @@ from PySide6.QtWidgets import (
     QStyleOptionSlider,
     QTableWidget,
     QTableWidgetItem,
+    QToolButton,
     QVBoxLayout,
     QWidget,
 )
@@ -50,7 +54,13 @@ from app.core.config import (
 )
 from app.core.deeplung_runner import world_to_original_voxel
 from app.core.fleischner import evaluate_fleischner, localize_rule_result
-from app.core.mhd import resolve_mhd_data_file
+from app.core.mhd import (
+    AmbiguousMhdForDataError,
+    MissingMhdForDataError,
+    MhdResolutionError,
+    find_mhd_candidates_for_data,
+    resolve_ct_selection,
+)
 from app.core.report import build_report_payload, build_report_pdf
 from app.core.viewer import (
     candidate_slices,
@@ -63,18 +73,216 @@ from app.core.viewer import (
     STATUS_LABELS,
 )
 
-STATUS_OPTIONS = ["не проверен", "подтверждён", "отклонён"]
+STATUS_OPTIONS = ["На проверке", "Подтверждено", "Отклонено"]
 STATUS_KEYS = ["pending", "accepted", "rejected"]
 LIMITATIONS = [
-    "Исследовательский прототип; не является медицинским изделием и не ставит диагноз.",
-    "Оценка модели DeepLung DPN-26 не является вероятностью рака или диагнозом.",
-    "Модель обучена и оценивалась на LUNA16; переносимость на другие данные не доказана.",
-    "Экспертный модуль реализует только 11 правил локального LNDB Fleischner v1 (2017).",
-    "При неполных данных или вне области применения рекомендация не формируется.",
-    "Все подтверждения, измерения и выводы требуют проверки врачом.",
+    "Исследовательский прототип; не является клиническим диагнозом или системой поддержки.",
+    "Модель обучена на LUNA16; обобщаемость на другие данные не гарантирована.",
+    "Экспертный модуль покрывает только 11 правил детального LNDB Fleischner v1 (2017).",
+    "Не покрыты: пациенты с фиброзом/иммунодефицитом/известным раком лёгких, перигиссуральные/плевральные узлы, скрининг, множественные (>1) узлы.",
+    "Терминология, порог и рекомендации требуют проверки врачом.",
 ]
 
+SETTINGS_ORG = "ExpertSystem"
+SETTINGS_APP = "LungNoduleDesktop"
 
+LIGHT_THEME = {
+    "name": "light",
+    "bg": "#EAF4FB",
+    "panel": "#FFFFFF",
+    "panel_alt": "#F7FBFF",
+    "text": "#16324A",
+    "muted": "#4B647A",
+    "border": "#B9D3E8",
+    "input_bg": "#FFFFFF",
+    "input_border": "#9FC0DD",
+    "button_bg": "#25567B",
+    "button_text": "#FFFFFF",
+    "button_hover": "#033E6B",
+    "button_pressed": "#033E6B",
+    "button_disabled_bg": "#D7E4EF",
+    "button_disabled_text": "#6F8294",
+    "accent": "#0B61A4",
+    "accent_soft": "#DCEFFB",
+    "link": "#0B61A4",
+    "warn_bg": "#FFF4DE",
+    "warn_border": "#FFAD40",
+    "warn_text": "#7A4300",
+    "danger": "#B42318",
+    "success": "#1F6A45",
+    "table_header": "#E6F1FA",
+    "selection": "#CFE7F8",
+    "slider_groove": "#C7DBEA",
+    "selection_bg": "#25567B",
+    "selection_text": "#FFFFFF",
+}
+
+DARK_THEME = {
+    "name": "dark",
+    "bg": "#1A1F26",
+    "panel": "#232A33",
+    "panel_alt": "#2A323D",
+    "text": "#E8EEF5",
+    "muted": "#B9C6D3",
+    "border": "#44505E",
+    "input_bg": "#1D232B",
+    "input_border": "#5A6A7B",
+    "button_bg": "#25567B",
+    "button_text": "#FFFFFF",
+    "button_hover": "#3A7AAE",
+    "button_pressed": "#033E6B",
+    "button_disabled_bg": "#3A434E",
+    "button_disabled_text": "#98A5B2",
+    "accent": "#3F92D2",
+    "accent_soft": "#31485D",
+    "link": "#7FC0FF",
+    "warn_bg": "#4A3A22",
+    "warn_border": "#FFAD40",
+    "warn_text": "#FFD28A",
+    "danger": "#FF8A80",
+    "success": "#8FD3A8",
+    "table_header": "#2F3945",
+    "selection": "#3A5D7A",
+    "slider_groove": "#596575",
+    "selection_bg": "#3F92D2",
+    "selection_text": "#FFFFFF",
+}
+
+
+def build_stylesheet(theme: dict[str, str]) -> str:
+    return f"""
+    QWidget {{
+        background-color: {theme['bg']};
+        color: {theme['text']};
+        font-size: 12px;
+    }}
+    QMainWindow, QDialog {{
+        background-color: {theme['bg']};
+    }}
+    QGroupBox {{
+        background-color: {theme['panel']};
+        border: 1px solid {theme['border']};
+        border-radius: 6px;
+        margin-top: 10px;
+        padding: 10px 8px 8px 8px;
+        font-weight: 600;
+    }}
+    QGroupBox::title {{
+        subcontrol-origin: margin;
+        left: 10px;
+        padding: 0 4px;
+        color: {theme['text']};
+    }}
+    QLabel {{
+        background: transparent;
+    }}
+    QLineEdit, QSpinBox, QDoubleSpinBox, QComboBox, QPlainTextEdit, QTableWidget {{
+        background-color: {theme['input_bg']};
+        color: {theme['text']};
+        border: 1px solid {theme['input_border']};
+        border-radius: 4px;
+        padding: 4px;
+        selection-background-color: {theme['selection_bg']};
+        selection-color: {theme['selection_text']};
+    }}
+    QLineEdit, QAbstractSpinBox {{
+        selection-background-color: {theme['selection_bg']};
+        selection-color: {theme['selection_text']};
+    }}
+    QPlainTextEdit {{
+        padding: 6px;
+    }}
+    QTableWidget {{
+        gridline-color: {theme['border']};
+        alternate-background-color: {theme['panel_alt']};
+    }}
+    QHeaderView::section {{
+        background-color: {theme['table_header']};
+        color: {theme['text']};
+        border: 1px solid {theme['border']};
+        padding: 4px;
+        font-weight: 600;
+    }}
+    QPushButton {{
+        background-color: {theme['button_bg']};
+        color: {theme['button_text']};
+        border: 1px solid {theme['button_bg']};
+        border-radius: 4px;
+        padding: 6px 10px;
+        font-weight: 600;
+        min-height: 18px;
+    }}
+    QPushButton:hover {{
+        background-color: {theme['button_hover']};
+        border-color: {theme['button_hover']};
+    }}
+    QPushButton:pressed {{
+        background-color: {theme['button_pressed']};
+    }}
+    QPushButton:disabled {{
+        background-color: {theme['button_disabled_bg']};
+        color: {theme['button_disabled_text']};
+        border-color: {theme['button_disabled_bg']};
+    }}
+    QPushButton#secondary, QToolButton {{
+        background-color: {theme['panel']};
+        color: {theme['text']};
+        border: 1px solid {theme['input_border']};
+    }}
+    QPushButton#secondary:hover, QToolButton:hover {{
+        background-color: {theme['accent_soft']};
+        border-color: {theme['accent']};
+    }}
+    QToolButton {{
+        border-radius: 4px;
+        padding: 5px 8px;
+        font-weight: 600;
+    }}
+    QProgressBar {{
+        border: 1px solid {theme['border']};
+        border-radius: 4px;
+        background: {theme['panel_alt']};
+        text-align: center;
+        min-height: 16px;
+    }}
+    QProgressBar::chunk {{
+        background-color: {theme['accent']};
+        border-radius: 3px;
+    }}
+    QSlider::groove:horizontal {{
+        border: 1px solid {theme['border']};
+        height: 6px;
+        background: {theme['slider_groove']};
+        border-radius: 3px;
+    }}
+    QSlider::handle:horizontal {{
+        background: {theme['accent']};
+        border: 1px solid {theme['accent']};
+        width: 14px;
+        margin: -5px 0;
+        border-radius: 7px;
+    }}
+    QCheckBox {{
+        spacing: 6px;
+    }}
+    QCheckBox::indicator {{
+        width: 14px;
+        height: 14px;
+    }}
+    QStatusBar {{
+        background: {theme['panel']};
+        color: {theme['muted']};
+        border-top: 1px solid {theme['border']};
+    }}
+    QScrollArea {{
+        border: none;
+        background: transparent;
+    }}
+    QLabel#muted {{
+        color: {theme['muted']};
+        background: transparent;
+    }}
+    """
 class CandidateSlider(QSlider):
     """Ползунок среза с постоянными отметками срезов с кандидатами."""
 
@@ -107,16 +315,18 @@ class CandidateSlider(QSlider):
 
 
 class ClickableSliceLabel(QLabel):
-    """Просмотр среза с обработкой нажатия на отметку кандидата."""
+    """Отображение среза с обработкой клика по метке кандидата."""
 
     marker_clicked = Signal(str)
+    wheel_delta = Signal(int)
 
     def __init__(self, parent=None) -> None:
         super().__init__(parent)
         self.markers: list[Marker] = []
         self.setAlignment(Qt.AlignCenter)
         self.setMinimumSize(360, 360)
-        self.setStyleSheet("background-color: #10141a; border: 1px solid #2c3541; border-radius: 4px;")
+        self.setStyleSheet("background-color: #10141a; color: #FFFFFF; border: 1px solid #44505E; border-radius: 4px;")
+        self.setFocusPolicy(Qt.StrongFocus)
 
     def mousePressEvent(self, event) -> None:  # noqa: N802
         pos = event.position().toPoint()
@@ -129,6 +339,16 @@ class ClickableSliceLabel(QLabel):
         if best is not None:
             self.marker_clicked.emit(best.candidate_id)
         super().mousePressEvent(event)
+
+    def wheelEvent(self, event) -> None:  # noqa: N802
+        delta = event.angleDelta().y()
+        if delta == 0:
+            delta = event.pixelDelta().y()
+        if delta > 0:
+            self.wheel_delta.emit(1)
+        elif delta < 0:
+            self.wheel_delta.emit(-1)
+        event.accept()
 
 
 class CollapsibleBox(QGroupBox):
@@ -193,12 +413,261 @@ class SizeSpinBox(QDoubleSpinBox):
         self.setValue(0.0)
 
 
+
+class FullscreenViewerDialog(QDialog):
+    def __init__(self, owner: "DesktopWindow") -> None:
+        super().__init__(owner)
+        self.owner = owner
+        self.setWindowTitle("Просмотр КТ — во весь экран")
+        self.setModal(False)
+        self.setWindowFlags(Qt.Window | Qt.WindowMinMaxButtonsHint | Qt.WindowCloseButtonHint | Qt.WindowTitleHint)
+        self.resize(1400, 900)
+
+        root = QVBoxLayout(self)
+        root.setContentsMargins(10, 10, 10, 10)
+        root.setSpacing(8)
+
+        top = QHBoxLayout()
+        top.setSpacing(8)
+        top.addWidget(QLabel("Плоскость:"))
+        self.combo_plane = QComboBox()
+        for key, label in PLANE_LABELS.items():
+            self.combo_plane.addItem(label, key)
+        self.combo_plane.currentIndexChanged.connect(self._on_plane_changed)
+        top.addWidget(self.combo_plane)
+
+        top.addWidget(QLabel("Окно (HU):"))
+        self.spin_width = QSpinBox()
+        self.spin_width.setRange(200, 4000)
+        self.spin_width.setSingleStep(100)
+        self.spin_width.valueChanged.connect(self._on_window_changed)
+        top.addWidget(self.spin_width)
+
+        top.addWidget(QLabel("Уровень (HU):"))
+        self.spin_level = QSpinBox()
+        self.spin_level.setRange(-1500, 500)
+        self.spin_level.setSingleStep(50)
+        self.spin_level.valueChanged.connect(self._on_window_changed)
+        top.addWidget(self.spin_level)
+
+        self.btn_reset_window = QPushButton("Сбросить окно")
+        self.btn_reset_window.setObjectName("secondary")
+        self.btn_reset_window.clicked.connect(self.owner._reset_window)
+        top.addWidget(self.btn_reset_window)
+
+        self.btn_toggle_markers = QPushButton("Скрыть метки")
+        self.btn_toggle_markers.setObjectName("secondary")
+        self.btn_toggle_markers.setCheckable(True)
+        self.btn_toggle_markers.setMinimumWidth(140)
+        self.btn_toggle_markers.toggled.connect(self.owner._on_markers_toggled)
+        top.addWidget(self.btn_toggle_markers)
+
+        self.btn_close = QPushButton("Обычный размер")
+        self.btn_close.clicked.connect(self.close)
+        top.addWidget(self.btn_close)
+        top.addStretch(1)
+        root.addLayout(top)
+
+        mid = QHBoxLayout()
+        mid.setSpacing(10)
+
+        left = QVBoxLayout()
+        left.setSpacing(6)
+        self.slice_label = ClickableSliceLabel()
+        self.slice_label.setMinimumSize(640, 640)
+        self.slice_label.setSizePolicy(self.slice_label.sizePolicy().Policy.Expanding, self.slice_label.sizePolicy().Policy.Expanding)
+        self.slice_label.marker_clicked.connect(self.owner._jump_to_candidate)
+        self.slice_label.wheel_delta.connect(self.owner._step_slice)
+        left.addWidget(self.slice_label, 1)
+
+        nav = QHBoxLayout()
+        self.lbl_slice = QLabel("Срез: —")
+        nav.addWidget(self.lbl_slice)
+        nav.addStretch(1)
+        self.lbl_ticks = QLabel("")
+        self.lbl_ticks.setObjectName("muted")
+        nav.addWidget(self.lbl_ticks)
+        left.addLayout(nav)
+
+        self.slice_slider = CandidateSlider()
+        self.slice_slider.valueChanged.connect(self._on_slice_changed)
+        left.addWidget(self.slice_slider)
+        mid.addLayout(left, 4)
+
+        right = QVBoxLayout()
+        right.setSpacing(6)
+        right.addWidget(QLabel("Кандидаты"))
+        self.candidate_list = QTableWidget(0, 3)
+        self.candidate_list.setHorizontalHeaderLabels(["ID", "Статус", "Срез"])
+        self.candidate_list.horizontalHeader().setStretchLastSection(True)
+        self.candidate_list.setSelectionBehavior(QTableWidget.SelectRows)
+        self.candidate_list.setEditTriggers(QTableWidget.NoEditTriggers)
+        self.candidate_list.cellClicked.connect(self._on_candidate_clicked)
+        right.addWidget(self.candidate_list, 1)
+        hint = QLabel("Колёсико мыши — листать срезы. Esc — обычный размер.")
+        hint.setWordWrap(True)
+        hint.setObjectName("muted")
+        right.addWidget(hint)
+        mid.addLayout(right, 1)
+
+        root.addLayout(mid, 1)
+        QShortcut(QKeySequence(Qt.Key_Escape), self, activated=self.close)
+
+    def sync_from_owner(self) -> None:
+        self.combo_plane.blockSignals(True)
+        idx = self.combo_plane.findData(self.owner._plane)
+        if idx >= 0:
+            self.combo_plane.setCurrentIndex(idx)
+        self.combo_plane.blockSignals(False)
+
+        for spin, owner_spin in ((self.spin_width, self.owner.spin_width), (self.spin_level, self.owner.spin_level)):
+            spin.blockSignals(True)
+            spin.setValue(owner_spin.value())
+            spin.blockSignals(False)
+
+        self.btn_toggle_markers.blockSignals(True)
+        self.btn_toggle_markers.setChecked(self.owner._show_markers)
+        self.btn_toggle_markers.setText("Скрыть метки" if self.owner._show_markers else "Показать метки")
+        self.btn_toggle_markers.blockSignals(False)
+
+        self._sync_slider_range()
+        self.slice_slider.blockSignals(True)
+        self.slice_slider.setValue(self.owner._slice_index)
+        self.slice_slider.blockSignals(False)
+        self._refresh_candidates()
+        self.render_view()
+
+    def _sync_slider_range(self) -> None:
+        if self.owner._volume_zyx is None:
+            self.slice_slider.setRange(0, 0)
+            return
+        axis = PLANE_AXIS[self.owner._plane]
+        maximum = max(0, self.owner._volume_zyx.shape[axis] - 1)
+        self.slice_slider.blockSignals(True)
+        self.slice_slider.setRange(0, maximum)
+        self.slice_slider.blockSignals(False)
+
+    def _refresh_candidates(self) -> None:
+        candidates = self.owner._candidate_records()
+        self.candidate_list.setRowCount(len(candidates))
+        shape = self.owner._volume_zyx.shape if self.owner._volume_zyx is not None else None
+        for row, cand in enumerate(candidates):
+            cid = str(cand.get("candidate_id", ""))
+            status = STATUS_LABELS.get(str(cand.get("review_status", "pending")), "")
+            slice_text = "—"
+            if shape is not None and self.owner._case is not None:
+                try:
+                    world = np.array([float(cand["coordZ"]), float(cand["coordY"]), float(cand["coordX"])])
+                    voxel = world_to_original_voxel(world, self.owner._case.meta)[0]
+                    idx = int(np.clip(round(voxel[PLANE_AXIS[self.owner._plane]]), 0, shape[PLANE_AXIS[self.owner._plane]] - 1))
+                    slice_text = str(idx)
+                except Exception:
+                    slice_text = "—"
+            self.candidate_list.setItem(row, 0, QTableWidgetItem(cid))
+            self.candidate_list.setItem(row, 1, QTableWidgetItem(status))
+            self.candidate_list.setItem(row, 2, QTableWidgetItem(slice_text))
+        if self.owner._current_candidate_id:
+            matches = self.candidate_list.findItems(self.owner._current_candidate_id, Qt.MatchExactly)
+            if matches:
+                self.candidate_list.selectRow(matches[0].row())
+
+    def _on_candidate_clicked(self, row: int, _col: int) -> None:
+        item = self.candidate_list.item(row, 0)
+        if item:
+            self.owner._jump_to_candidate(item.text())
+
+    def _on_plane_changed(self) -> None:
+        plane = str(self.combo_plane.currentData())
+        idx = self.owner.combo_plane.findData(plane)
+        if idx >= 0 and plane != self.owner._plane:
+            self.owner.combo_plane.setCurrentIndex(idx)
+
+    def _on_slice_changed(self, value: int) -> None:
+        if value != self.owner._slice_index:
+            self.owner.slice_slider.setValue(int(value))
+
+    def _on_window_changed(self) -> None:
+        self.owner.spin_width.blockSignals(True)
+        self.owner.spin_width.setValue(self.spin_width.value())
+        self.owner.spin_width.blockSignals(False)
+        self.owner.spin_level.blockSignals(True)
+        self.owner.spin_level.setValue(self.spin_level.value())
+        self.owner.spin_level.blockSignals(False)
+        self.owner._render_view()
+
+    def render_view(self) -> None:
+        if self.owner._volume_zyx is None or self.owner._case is None:
+            self.slice_label.setText("Срез недоступен")
+            self.lbl_slice.setText("Срез: —")
+            self.lbl_ticks.setText("")
+            return
+        # keep controls synced when changed from main window
+        for spin, owner_spin in ((self.spin_width, self.owner.spin_width), (self.spin_level, self.owner.spin_level)):
+            if spin.value() != owner_spin.value():
+                spin.blockSignals(True)
+                spin.setValue(owner_spin.value())
+                spin.blockSignals(False)
+        idx = self.combo_plane.findData(self.owner._plane)
+        if idx >= 0 and self.combo_plane.currentIndex() != idx:
+            self.combo_plane.blockSignals(True)
+            self.combo_plane.setCurrentIndex(idx)
+            self.combo_plane.blockSignals(False)
+        if self.btn_toggle_markers.isChecked() != self.owner._show_markers:
+            self.btn_toggle_markers.blockSignals(True)
+            self.btn_toggle_markers.setChecked(self.owner._show_markers)
+            self.btn_toggle_markers.setText("Скрыть метки" if self.owner._show_markers else "Показать метки")
+            self.btn_toggle_markers.blockSignals(False)
+        meta = self.owner._case.meta
+        candidates = self.owner._candidate_records()
+        shape = self.owner._volume_zyx.shape
+        ticks = candidate_slices(candidates, meta, self.owner._plane, shape)
+        self.slice_slider.set_candidate_slices(ticks)
+        max_idx = shape[PLANE_AXIS[self.owner._plane]] - 1
+        self.lbl_slice.setText(f"Срез: {self.owner._slice_index} из {max_idx}")
+        self.lbl_ticks.setText(f"Метки кандидатов на шкале: {len(ticks)}" if self.owner._show_markers else "Метки кандидатов скрыты")
+        size = self.slice_label.contentsRect().size()
+        # Stable render box: avoid zoom/crop jumps when controls relayout (e.g. toggle button text).
+        target_w = max(640, size.width() - 4)
+        target_h = max(640, size.height() - 4)
+        pixmap, markers = render_slice_pixmap(
+            self.owner._volume_zyx,
+            meta,
+            candidates,
+            self.owner._plane,
+            self.owner._slice_index,
+            level=self.owner.spin_level.value(),
+            width=self.owner.spin_width.value(),
+            target_width=target_w,
+            target_height=target_h,
+            show_markers=self.owner._show_markers,
+        )
+        self.slice_label.markers = markers
+        self.slice_label.setPixmap(pixmap)
+        self._sync_slider_range()
+        self.slice_slider.blockSignals(True)
+        self.slice_slider.setValue(self.owner._slice_index)
+        self.slice_slider.blockSignals(False)
+        self._refresh_candidates()
+
+    def resizeEvent(self, event) -> None:  # noqa: N802
+        super().resizeEvent(event)
+        self.render_view()
+
+    def closeEvent(self, event) -> None:  # noqa: N802
+        self.owner._fullscreen_dialog = None
+        super().closeEvent(event)
+
 class DesktopWindow(QMainWindow):
     def __init__(self) -> None:
         super().__init__()
         self.setWindowTitle("Модуль экспертной системы")
         self.setMinimumSize(1024, 700)
         self.resize(1360, 820)
+
+        self._settings = QSettings(SETTINGS_ORG, SETTINGS_APP)
+        self._theme_name = str(self._settings.value("theme", "light") or "light").lower()
+        if self._theme_name not in {"light", "dark"}:
+            self._theme_name = "light"
 
         self._worker: AnalysisWorker | None = None
         self._case: Any = None
@@ -212,9 +681,31 @@ class DesktopWindow(QMainWindow):
         self._current_candidate_id: str | None = None
         self._expert_result: dict[str, Any] | None = None
         self._updating_table = False
+        self._selected_mhd: Path | None = None
+        self._show_markers = True
+        self._fullscreen_dialog: FullscreenViewerDialog | None = None
 
         self._build_ui()
+        self._apply_theme(self._theme_name, persist=False)
         self._set_running(False)
+        self._fit_to_available_screen()
+
+    def _fit_to_available_screen(self) -> None:
+        screen = QApplication.primaryScreen()
+        if screen is None:
+            return
+        avail = screen.availableGeometry()
+        # Leave room for taskbar; shrink only if needed.
+        if self.height() > avail.height() or self.width() > avail.width():
+            self.resize(min(self.width(), avail.width() - 16), min(self.height(), avail.height() - 16))
+        # Keep top-left visible.
+        x = min(max(self.x(), avail.left()), max(avail.left(), avail.right() - self.width() + 1))
+        y = min(max(self.y(), avail.top()), max(avail.top(), avail.bottom() - self.height() + 1))
+        self.move(x, y)
+
+    def showEvent(self, event) -> None:  # noqa: N802
+        super().showEvent(event)
+        self._fit_to_available_screen()
 
     # ---------------------------------------------------------------- UI
     def _build_ui(self) -> None:
@@ -224,16 +715,33 @@ class DesktopWindow(QMainWindow):
         root.setContentsMargins(8, 8, 8, 6)
         root.setSpacing(6)
 
-        banner = QLabel(
+        top_row = QHBoxLayout()
+        top_row.setSpacing(8)
+        self.banner_frame = QFrame()
+        self.banner_frame.setObjectName("bannerFrame")
+        banner_layout = QHBoxLayout(self.banner_frame)
+        banner_layout.setContentsMargins(10, 6, 8, 6)
+        banner_layout.setSpacing(8)
+        self.banner_label = QLabel(
             "Исследовательский прототип. Результат не является медицинским диагнозом "
             "и требует проверки врачом. Оценка модели — не вероятность рака."
         )
-        banner.setWordWrap(True)
-        banner.setStyleSheet(
-            "background-color: #fff4e5; color: #8a4b08; border: 1px solid #f0c891; "
-            "border-radius: 4px; padding: 5px 8px; font-weight: 600;"
-        )
-        root.addWidget(banner)
+        self.banner_label.setWordWrap(True)
+        self.banner_label.setObjectName("bannerLabel")
+        banner_layout.addWidget(self.banner_label, 1)
+        self.btn_close_banner = QToolButton()
+        self.btn_close_banner.setText("✕")
+        self.btn_close_banner.setToolTip("Скрыть сообщение на время текущего сеанса")
+        self.btn_close_banner.clicked.connect(self.banner_frame.hide)
+        banner_layout.addWidget(self.btn_close_banner, 0, Qt.AlignTop)
+        top_row.addWidget(self.banner_frame, 1)
+
+        self.btn_settings = QToolButton()
+        self.btn_settings.setText("⚙")
+        self.btn_settings.setToolTip("Настройки")
+        self.btn_settings.clicked.connect(self._open_settings)
+        top_row.addWidget(self.btn_settings, 0, Qt.AlignTop)
+        root.addLayout(top_row)
 
         splitter = QSplitter(Qt.Horizontal)
         splitter.setChildrenCollapsible(False)
@@ -246,7 +754,7 @@ class DesktopWindow(QMainWindow):
         splitter.setSizes([640, 700])
         root.addWidget(splitter, 1)
 
-        self.statusBar().showMessage("Готово. Выберите файл КТ в формате .mhd.")
+        self.statusBar().showMessage("")
 
     def _build_left_panel(self) -> QWidget:
         panel = QWidget()
@@ -260,10 +768,10 @@ class DesktopWindow(QMainWindow):
         fl.setSpacing(5)
         row1 = QHBoxLayout()
         self.path_edit = QLineEdit()
-        self.path_edit.setPlaceholderText("Путь к файлу КТ (.mhd), например C:\\...\\scan.mhd")
+        self.path_edit.setPlaceholderText("Путь к файлу КТ (.mhd / .raw / .zraw)")
         self.path_edit.returnPressed.connect(self._validate_selected_path)
-        self.btn_browse = QPushButton("Выбрать файл .mhd")
-        self.btn_browse.clicked.connect(self._browse_mhd)
+        self.btn_browse = QPushButton("Выбрать файл КТ")
+        self.btn_browse.clicked.connect(self._browse_ct_file)
         row1.addWidget(self.path_edit, 1)
         row1.addWidget(self.btn_browse)
         fl.addLayout(row1)
@@ -272,7 +780,7 @@ class DesktopWindow(QMainWindow):
         self.btn_run = QPushButton("Запустить анализ")
         self.btn_run.setObjectName("primary")
         self.btn_run.clicked.connect(lambda: self._start_analysis(repeat=False))
-        self.btn_repeat = QPushButton("Повторить анализ")
+        self.btn_repeat = QPushButton("Загрузить другой файл")
         self.btn_repeat.clicked.connect(lambda: self._start_analysis(repeat=True))
         row2.addWidget(self.btn_run, 1)
         row2.addWidget(self.btn_repeat, 1)
@@ -309,8 +817,9 @@ class DesktopWindow(QMainWindow):
         self.slice_slider.setRange(0, 0)
         self.slice_slider.valueChanged.connect(self._on_slice_changed)
         vl.addWidget(self.slice_slider)
-        self.lbl_ticks = QLabel("Жёлтые метки на шкале — срезы с кандидатами.")
-        self.lbl_ticks.setStyleSheet("color: #666; font-size: 10px;")
+        self.lbl_ticks = QLabel("Метки на шкале — срезы с кандидатами.")
+        self.lbl_ticks.setObjectName("muted")
+        self.lbl_ticks.setStyleSheet("font-size: 10px;")
         vl.addWidget(self.lbl_ticks)
 
         win_row = QHBoxLayout()
@@ -329,20 +838,37 @@ class DesktopWindow(QMainWindow):
         self.spin_level.valueChanged.connect(self._render_view)
         win_row.addWidget(self.spin_level)
         self.btn_reset_window = QPushButton("Сбросить окно")
+        self.btn_reset_window.setObjectName("secondary")
         self.btn_reset_window.clicked.connect(self._reset_window)
         win_row.addWidget(self.btn_reset_window)
         vl.addLayout(win_row)
 
+        action_row = QHBoxLayout()
+        self.btn_toggle_markers = QPushButton("Скрыть метки")
+        self.btn_toggle_markers.setObjectName("secondary")
+        self.btn_toggle_markers.setCheckable(True)
+        self.btn_toggle_markers.setChecked(True)
+        self.btn_toggle_markers.setMinimumWidth(140)
+        self.btn_toggle_markers.toggled.connect(self._on_markers_toggled)
+        action_row.addWidget(self.btn_toggle_markers)
+        self.btn_fullscreen = QPushButton("Во весь экран")
+        self.btn_fullscreen.clicked.connect(self._open_fullscreen_viewer)
+        action_row.addWidget(self.btn_fullscreen)
+        action_row.addStretch(1)
+        vl.addLayout(action_row)
+
         self.slice_label = ClickableSliceLabel()
-        self.slice_label.setText("Запустите анализ, чтобы просмотреть срезы КТ")
+        self.slice_label.setText("Запустите анализ, чтобы посмотреть срезы КТ")
         self.slice_label.marker_clicked.connect(self._jump_to_candidate)
+        self.slice_label.wheel_delta.connect(self._step_slice)
         vl.addWidget(self.slice_label, 1)
         self.lbl_legend = QLabel(
-            "Цвет меток: жёлтый — не проверен, зелёный — подтверждён, красный — отклонён. "
-            "Нажмите на метку или строку списка для перехода к кандидату."
+            "Цвет метки: оранжевый — на проверке, зелёный — подтверждён, красный — отклонён. "
+            "Нажмите на метку или кнопку в строке для перехода к кандидату."
         )
         self.lbl_legend.setWordWrap(True)
-        self.lbl_legend.setStyleSheet("color: #555; font-size: 10px;")
+        self.lbl_legend.setObjectName("muted")
+        self.lbl_legend.setStyleSheet("font-size: 10px; padding-top: 2px;")
         vl.addWidget(self.lbl_legend)
         layout.addWidget(view_box, 1)
         return panel
@@ -510,40 +1036,183 @@ class DesktopWindow(QMainWindow):
         lay.addStretch(1)
         return scroll
 
+    # ---------------------------------------------------------------- Настройки/тема
+    def _open_settings(self) -> None:
+        dlg = QDialog(self)
+        dlg.setWindowTitle("Настройки")
+        layout = QVBoxLayout(dlg)
+        layout.addWidget(QLabel("Тема интерфейса:"))
+        combo = QComboBox()
+        combo.addItem("Светлая", "light")
+        combo.addItem("Тёмная", "dark")
+        idx = combo.findData(self._theme_name)
+        if idx >= 0:
+            combo.setCurrentIndex(idx)
+        layout.addWidget(combo)
+        hint = QLabel("Тема сохраняется и будет применена при следующем запуске.")
+        hint.setWordWrap(True)
+        hint.setObjectName("muted")
+        layout.addWidget(hint)
+        buttons = QDialogButtonBox(QDialogButtonBox.Close)
+        buttons.rejected.connect(dlg.reject)
+        buttons.accepted.connect(dlg.accept)
+        layout.addWidget(buttons)
+        combo.currentIndexChanged.connect(lambda: self._apply_theme(str(combo.currentData())))
+        dlg.exec()
+
+    def _apply_theme(self, name: str, *, persist: bool = True) -> None:
+        theme = LIGHT_THEME if name == "light" else DARK_THEME
+        self._theme_name = theme["name"]
+        app = QApplication.instance()
+        if app is not None:
+            app.setStyleSheet(build_stylesheet(theme))
+        # Banner uses warning-like palette but must remain readable in both themes.
+        self.banner_frame.setStyleSheet(
+            f"QFrame#bannerFrame {{ background-color: {theme['warn_bg']}; border: 1px solid {theme['warn_border']}; border-radius: 6px; }}"
+            f"QLabel#bannerLabel {{ color: {theme['warn_text']}; background: transparent; font-weight: 600; }}"
+        )
+        self.btn_close_banner.setStyleSheet(
+            f"QToolButton {{ color: {theme['warn_text']}; border: none; background: transparent; padding: 2px 6px; font-size: 13px; }}"
+            f"QToolButton:hover {{ background-color: rgba(0, 0, 0, 20); border-radius: 4px; }}"
+        )
+        self._apply_status_style()
+        if persist:
+            self._settings.setValue("theme", self._theme_name)
+        if self._fullscreen_dialog is not None:
+            self._fullscreen_dialog.setStyleSheet(app.styleSheet() if app else "")
+
+    def _status_color(self, *, error: bool) -> str:
+        theme = LIGHT_THEME if self._theme_name == "light" else DARK_THEME
+        return theme["danger"] if error else theme["success"]
+
+    def _apply_status_style(self) -> None:
+        # Re-apply current status color using theme.
+        text = self.lbl_status.text() or ""
+        is_error = "не найден" in text.lower() or "ошибка" in text.lower() or "не удалось" in text.lower() or "повреж" in text.lower()
+        color = self._status_color(error=is_error)
+        self.lbl_status.setStyleSheet(f"color: {color}; font-size: 11px;")
+
+    def _sync_marker_ui(self) -> None:
+        self._on_markers_toggled(self._show_markers)
+
+    def _on_markers_toggled(self, checked: bool) -> None:
+        self._show_markers = bool(checked)
+        text = "Скрыть метки" if self._show_markers else "Показать метки"
+        if hasattr(self, "btn_toggle_markers"):
+            self.btn_toggle_markers.blockSignals(True)
+            self.btn_toggle_markers.setChecked(self._show_markers)
+            self.btn_toggle_markers.setText(text)
+            self.btn_toggle_markers.blockSignals(False)
+        if self._fullscreen_dialog is not None:
+            self._fullscreen_dialog.btn_toggle_markers.blockSignals(True)
+            self._fullscreen_dialog.btn_toggle_markers.setChecked(self._show_markers)
+            self._fullscreen_dialog.btn_toggle_markers.setText(text)
+            self._fullscreen_dialog.btn_toggle_markers.blockSignals(False)
+        self._render_view()
+
+    def _open_fullscreen_viewer(self) -> None:
+        if self._volume_zyx is None or self._case is None:
+            QMessageBox.information(self, "Просмотр КТ", "Сначала загрузите исследование и выполните анализ/просмотр среза.")
+            return
+        if self._fullscreen_dialog is None:
+            self._fullscreen_dialog = FullscreenViewerDialog(self)
+        self._fullscreen_dialog.sync_from_owner()
+        self._fullscreen_dialog.show()
+        # Maximize within available screen area (keeps taskbar visible on Windows).
+        self._fullscreen_dialog.showMaximized()
+        self._fullscreen_dialog.raise_()
+        self._fullscreen_dialog.activateWindow()
+
+    def _step_slice(self, delta: int) -> None:
+        if self.slice_slider.maximum() <= self.slice_slider.minimum():
+            return
+        self.slice_slider.setValue(self.slice_slider.value() + (1 if delta > 0 else -1))
+
     # ---------------------------------------------------------------- Файл КТ
-    def _browse_mhd(self) -> None:
+    def _browse_ct_file(self) -> None:
         path, _ = QFileDialog.getOpenFileName(
-            self, "Выбрать файл КТ MetaImage", "", "Файлы MetaImage (*.mhd);;Все файлы (*)"
+            self,
+            "Выбрать файл КТ",
+            "",
+            "Файлы КТ (*.mhd *.raw *.zraw);;MetaImage (*.mhd);;Данные RAW/ZRAW (*.raw *.zraw);;Все файлы (*)",
         )
         if path:
             self.path_edit.setText(path)
         self._validate_selected_path()
 
+    def _browse_mhd(self) -> None:
+        # Backward-compatible alias.
+        self._browse_ct_file()
+
     def _validate_selected_path(self) -> Path | None:
         raw = self.path_edit.text().strip().strip('"')
         if not raw:
+            self._selected_mhd = None
             self._set_status("Файл КТ не выбран.", error=False)
             return None
         try:
-            header = resolve_mhd_data_file(raw)
-        except (ValueError, FileNotFoundError) as exc:
+            header = self._resolve_selection(raw)
+        except (MhdResolutionError, ValueError, FileNotFoundError, OSError) as exc:
+            self._selected_mhd = None
             self._set_status(str(exc), error=True)
-            self.statusBar().showMessage("Проверьте файл данных КТ.")
+            self.statusBar().showMessage("Проверьте выбранный файл КТ.")
             return None
+        selected = Path(raw)
         info = ""
         if header.dim_size_xyz is not None:
             info = f" | размер {header.dim_size_xyz[0]}×{header.dim_size_xyz[1]}×{header.dim_size_xyz[2]}"
+        if selected.suffix.lower() in {".raw", ".zraw"}:
+            prefix = f"Выбран файл данных {selected.name}. Найден заголовок: {header.mhd_path.name}."
+        else:
+            prefix = f"Файл выбран: {header.mhd_path.name}."
         self._set_status(
-            f"Файл выбран: {header.mhd_path.name}. Данные найдены: {header.data_file_name}"
+            f"{prefix} Данные: {header.data_file_name}"
             f"{' (сжатый)' if header.compressed else ''}{info}.",
             error=False,
         )
         self.btn_run.setEnabled(True)
         return header.mhd_path
 
+    def _resolve_selection(self, raw: str) -> Any:
+        selected = Path(raw)
+        suffix = selected.suffix.lower()
+        if suffix == ".mhd":
+            header = resolve_ct_selection(selected)
+            self._selected_mhd = header.mhd_path
+            return header
+        if suffix in {".raw", ".zraw"}:
+            if self._selected_mhd and self._selected_mhd.exists():
+                try:
+                    header = resolve_ct_selection(selected, selected_mhd=self._selected_mhd)
+                    return header
+                except MhdResolutionError:
+                    pass
+            candidates = find_mhd_candidates_for_data(selected)
+            if not candidates:
+                raise MissingMhdForDataError(selected)
+            if len(candidates) == 1:
+                header = resolve_ct_selection(selected, selected_mhd=candidates[0])
+                self._selected_mhd = header.mhd_path
+                return header
+            choice, ok = QInputDialog.getItem(
+                self,
+                "Выберите заголовок .mhd",
+                f"Для {selected.name} найдено несколько заголовков .mhd. Выберите подходящий:",
+                [str(p) for p in candidates],
+                0,
+                False,
+            )
+            if not ok or not choice:
+                raise AmbiguousMhdForDataError(selected, candidates)
+            chosen = Path(choice)
+            header = resolve_ct_selection(selected, selected_mhd=chosen)
+            self._selected_mhd = header.mhd_path
+            return header
+        raise ValueError("Поддерживаются только файлы .mhd, .raw и .zraw.")
+
     def _set_status(self, text: str, *, error: bool = False) -> None:
         self.lbl_status.setText(text)
-        self.lbl_status.setStyleSheet(f"color: {'#a61c1c' if error else '#2d5a3d'}; font-size: 11px;")
+        self.lbl_status.setStyleSheet(f"color: {self._status_color(error=error)}; font-size: 11px;")
 
     # ---------------------------------------------------------------- Анализ
     def _inference_params(self) -> dict[str, Any]:
@@ -576,7 +1245,7 @@ class DesktopWindow(QMainWindow):
                 self._save_current_results()
         self._set_running(True)
         self.progress.setValue(0)
-        self._worker = AnalysisWorker(source, self._inference_params(), self._device(), self)
+        self._worker = AnalysisWorker(source, self._inference_params(), self._device(), selected_mhd=self._selected_mhd, parent=self)
         self._worker.progress.connect(self._on_progress)
         self._worker.finished_ok.connect(self._on_analysis_finished)
         self._worker.failed.connect(self._on_analysis_failed)
@@ -637,8 +1306,9 @@ class DesktopWindow(QMainWindow):
         self._detections = detections.copy()
         self._run_info = run_info
         self._artifacts_meta = artifacts_meta or {}
+        view_path = (case.meta or {}).get("resolved_mhd_path") or case.source_path
         try:
-            self._image = sitk.ReadImage(case.source_path)
+            self._image = sitk.ReadImage(str(view_path))
             self._volume_zyx = sitk.GetArrayFromImage(self._image)
         except Exception as exc:  # noqa: BLE001
             self._on_analysis_failed(f"Не удалось прочитать исходный КТ для просмотра: {exc}")
@@ -649,6 +1319,7 @@ class DesktopWindow(QMainWindow):
         self._update_summary()
         self._fill_table()
         self._reset_plane_and_slice()
+        self._sync_marker_ui()
         self._set_running(False)
         seg = (case.meta.get("segmentation") or {})
         seg_note = (
@@ -821,6 +1492,13 @@ class DesktopWindow(QMainWindow):
         self.slice_slider.blockSignals(False)
         self._slice_index = min(self._slice_index, maximum)
         self.slice_slider.setValue(self._slice_index)
+        if self._fullscreen_dialog is not None:
+            self._fullscreen_dialog._sync_slider_range()
+            self._fullscreen_dialog.combo_plane.blockSignals(True)
+            idx = self._fullscreen_dialog.combo_plane.findData(self._plane)
+            if idx >= 0:
+                self._fullscreen_dialog.combo_plane.setCurrentIndex(idx)
+            self._fullscreen_dialog.combo_plane.blockSignals(False)
 
     def _on_plane_changed(self) -> None:
         old_plane = self._plane
@@ -872,18 +1550,24 @@ class DesktopWindow(QMainWindow):
         self.slice_slider.set_candidate_slices(ticks)
         max_idx = shape[PLANE_AXIS[self._plane]] - 1
         self.lbl_slice.setText(f"Срез: {self._slice_index} из {max_idx}")
-        self.lbl_ticks.setText(
-            f"Жёлтые метки на шкале — срезы с кандидатами ({len(ticks)} из {max_idx + 1})."
-            if candidates else "Жёлтые метки на шкале — срезы с кандидатами."
-        )
-        size = self.slice_label.size()
+        if not candidates:
+            self.lbl_ticks.setText("Жёлтые метки на шкале — срезы с кандидатами.")
+        elif self._show_markers:
+            self.lbl_ticks.setText(f"Жёлтые метки на шкале — срезы с кандидатами ({len(ticks)} из {max_idx + 1}).")
+        else:
+            self.lbl_ticks.setText(f"Метки кандидатов скрыты (кандидатов: {len(candidates)}).")
+        size = self.slice_label.contentsRect().size()
         pixmap, markers = render_slice_pixmap(
             self._volume_zyx, meta, candidates, self._plane, self._slice_index,
             level=self.spin_level.value(), width=self.spin_width.value(),
-            target_width=max(360, size.width()), target_height=max(360, size.height()),
+            target_width=max(360, size.width() - 4),
+            target_height=max(360, size.height() - 4),
+            show_markers=self._show_markers,
         )
         self.slice_label.markers = markers
         self.slice_label.setPixmap(pixmap)
+        if self._fullscreen_dialog is not None:
+            self._fullscreen_dialog.render_view()
         # Проверка контраста в реальных HU (защита от «чёрного среза»).
         from app.core.viewer import plane_slice_2d
         stats = default_hu_window_stats(plane_slice_2d(self._volume_zyx, self._plane, self._slice_index))
@@ -908,6 +1592,8 @@ class DesktopWindow(QMainWindow):
             best = min(slices, key=lambda s: abs(s - target))
             self.slice_slider.setValue(best)
         self._highlight_row(candidate_id)
+        if self._fullscreen_dialog is not None:
+            self._fullscreen_dialog._refresh_candidates()
         self._render_view()
 
     # ---------------------------------------------------------------- Экспертный модуль

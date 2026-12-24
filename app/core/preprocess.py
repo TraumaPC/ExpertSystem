@@ -33,9 +33,9 @@ from scipy.ndimage import binary_dilation, generate_binary_structure, zoom
 from skimage.morphology import convex_hull_image
 
 from .config import LUNA_SEGMENTATION_DIR
-from .mhd import parse_mhd_header, resolve_mhd_data_file
+from .mhd import parse_mhd_header, resolve_ct_selection
 
-SUPPORTED_EXTENSIONS = (".mhd", ".nrrd", ".nhdr", ".nii", ".nii.gz", ".dcm")
+SUPPORTED_EXTENSIONS = (".mhd", ".raw", ".zraw", ".nrrd", ".nhdr", ".nii", ".nii.gz", ".dcm")
 
 
 @dataclass
@@ -59,19 +59,18 @@ def is_supported_input(path: str | Path) -> bool:
 
 def describe_supported_formats() -> str:
     return (
-        "Поддерживаемый формат в первой версии интерфейса: MetaImage (.mhd + .raw/.zraw). "
-        "Файл данных определяется из заголовка ElementDataFile."
+        "Поддерживаемые форматы: MetaImage (.mhd + .raw/.zraw). "
+        "Можно выбрать .mhd, .raw или .zraw; для raw/zraw будет использован соответствующий .mhd."
     )
 
 
 def _normalize_series_id(path: Path) -> str:
     name = path.name
     lower = name.lower()
-    for ext in (".nii.gz", ".mhd", ".nrrd", ".nhdr", ".nii", ".dcm"):
+    for ext in (".nii.gz", ".mhd", ".raw", ".zraw", ".nrrd", ".nhdr", ".nii", ".dcm"):
         if lower.endswith(ext):
             return name[: -len(ext)] or path.stem
     return path.stem
-
 
 def _read_dicom_series(input_path: Path) -> sitk.Image:
     if input_path.is_dir():
@@ -99,31 +98,43 @@ def _read_dicom_series(input_path: Path) -> sitk.Image:
     return image
 
 
-def read_image(input_path: str | Path) -> tuple[sitk.Image, str]:
+def read_image(input_path: str | Path, *, selected_mhd: str | Path | None = None) -> tuple[sitk.Image, str, Path]:
+    """Read CT image and return (image, format_label, resolved_path).
+
+    resolved_path is the actual .mhd path used for MetaImage inputs (possibly
+    resolved from a selected .raw/.zraw).
+    """
     path = Path(input_path)
     if not path.exists():
-        raise FileNotFoundError(f"Файл КТ не найден: {path}")
+        raise FileNotFoundError(f"Файл не найден: {path}")
     lower = path.name.lower()
     if path.is_dir() or lower.endswith(".dcm"):
         image = _read_dicom_series(path)
-        fmt = "DICOM"
-    else:
-        if lower.endswith(".mhd"):
-            # Validate ElementDataFile before calling SimpleITK so the user gets
-            # a clear message naming the missing .raw/.zraw file.
-            resolve_mhd_data_file(path)
-            image = sitk.ReadImage(str(path))
-            fmt = "MetaImage (.mhd)"
-        else:
-            image = sitk.ReadImage(str(path))
-            if lower.endswith((".nrrd", ".nhdr")):
-                fmt = "NRRD/NHDR"
-            elif lower.endswith((".nii", ".nii.gz")):
-                fmt = "NIfTI"
-            else:
-                fmt = path.suffix.lower().lstrip(".")
-    return image, fmt
+        return image, "DICOM", path
 
+    if lower.endswith((".raw", ".zraw")):
+        header = resolve_ct_selection(path, selected_mhd=selected_mhd)
+        resolved = header.mhd_path
+        image = sitk.ReadImage(str(resolved))
+        fmt = f"MetaImage ({path.suffix.lower()} + {resolved.name})"
+        return image, fmt, resolved
+
+    if lower.endswith(".mhd"):
+        # Validate ElementDataFile before calling SimpleITK so the user gets
+        # a clear message naming the missing .raw/.zraw file.
+        header = resolve_ct_selection(path)
+        resolved = header.mhd_path
+        image = sitk.ReadImage(str(resolved))
+        return image, "MetaImage (.mhd)", resolved
+
+    image = sitk.ReadImage(str(path))
+    if lower.endswith((".nrrd", ".nhdr")):
+        fmt = "NRRD/NHDR"
+    elif lower.endswith((".nii", ".nii.gz")):
+        fmt = "NIfTI"
+    else:
+        fmt = path.suffix.lower().lstrip(".")
+    return image, fmt, path
 
 def deeplung_isflip(image: sitk.Image, mhd_path: str | Path | None = None) -> bool:
     """Return the DeepLung `isflip` flag.
@@ -178,7 +189,7 @@ def _load_luna_mask(
     mask_path: Path, image: sitk.Image, origin: np.ndarray, spacing: np.ndarray, isflip: bool
 ) -> tuple[np.ndarray, dict[str, Any]] | None:
     """Load and validate an official LUNA16 mask using DeepLung's checks."""
-    mask_itk, _ = read_image(mask_path)
+    mask_itk, _, _ = read_image(mask_path)
     mask_arr = sitk.GetArrayFromImage(mask_itk)
     mask_origin = np.array(list(reversed(mask_itk.GetOrigin())), dtype=np.float64)
     mask_spacing = np.array(list(reversed(mask_itk.GetSpacing())), dtype=np.float64)
@@ -281,16 +292,17 @@ def preprocess_image_to_deeplung_meta(
     dilation_iterations=10,
     bone_threshold=210,
     case_id: str | None = None,
+    selected_mhd: str | Path | None = None,
 ) -> dict[str, Any]:
     """Preprocess a CT image into DeepLung cache-like files and return meta."""
     t0 = time.time()
     input_path = Path(input_path)
     out_dir = Path(out_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
-    image_sitk, source_format = read_image(input_path)
-    uid = case_id or _normalize_series_id(input_path)
+    image_sitk, source_format, resolved_path = read_image(input_path, selected_mhd=selected_mhd)
+    uid = case_id or _normalize_series_id(resolved_path if resolved_path.suffix.lower() == ".mhd" else input_path)
 
-    image, origin, spacing, isflip, direction = _sitk_to_numpy(image_sitk, input_path)
+    image, origin, spacing, isflip, direction = _sitk_to_numpy(image_sitk, resolved_path)
     lung_mask = None
     seg_info: dict[str, Any] = {}
     mask_path = _find_luna_mask_path(uid, input_path) if input_path.suffix.lower() == ".mhd" else None
@@ -392,6 +404,7 @@ def preprocess_image_to_deeplung_meta(
     meta = {
         "seriesuid": uid,
         "source_path": str(input_path),
+        "resolved_mhd_path": str(resolved_path),
         "source_format": source_format,
         "clean": clean,  # in-memory for immediate inference
         "origin": np.asarray(origin, dtype=np.float64),
@@ -409,7 +422,12 @@ def preprocess_image_to_deeplung_meta(
     return meta
 
 
-def prepare_case(input_path: str | Path, workspace: str | Path | None = None) -> PreparedCase:
+def prepare_case(
+    input_path: str | Path,
+    workspace: str | Path | None = None,
+    *,
+    selected_mhd: str | Path | None = None,
+) -> PreparedCase:
     input_path = Path(input_path)
     if workspace is None:
         td = tempfile.TemporaryDirectory(prefix="expertsystem_case_")
@@ -420,9 +438,15 @@ def prepare_case(input_path: str | Path, workspace: str | Path | None = None) ->
         base.mkdir(parents=True, exist_ok=True)
         temp_dir = str(base)
         td = None
-    case_id = _normalize_series_id(input_path)
+    # Use resolved mhd name for stable case id when user picked raw/zraw.
+    resolved_for_name = input_path
+    if input_path.suffix.lower() in {".raw", ".zraw"} and selected_mhd:
+        resolved_for_name = Path(selected_mhd)
+    elif input_path.suffix.lower() == ".mhd":
+        resolved_for_name = input_path
+    case_id = _normalize_series_id(resolved_for_name)
     pre_dir = base / "preprocessed"
-    meta = preprocess_image_to_deeplung_meta(input_path, pre_dir, case_id=case_id)
+    meta = preprocess_image_to_deeplung_meta(input_path, pre_dir, case_id=case_id, selected_mhd=selected_mhd)
     case = PreparedCase(
         case_id=case_id,
         source_path=str(input_path),

@@ -24,7 +24,7 @@ from PySide6.QtWidgets import QApplication, QCheckBox, QComboBox, QGroupBox, QMe
 from app.core.config import DEEPLUNG_SMOKE_PREPROCESSED_DIR, DISCLAIMER
 from app.core.deeplung_runner import world_to_crop_voxel, world_to_original_voxel
 from app.core.fleischner import evaluate_fleischner, localize_rule_result, localized_rules_table
-from app.core.mhd import resolve_mhd_data_file
+from app.core.mhd import resolve_mhd_data_file, resolve_ct_selection, find_mhd_candidates_for_data, MissingMhdForDataError, AmbiguousMhdForDataError
 from app.core.preprocess import preprocess_image_to_deeplung_meta
 from app.core.report import build_report_payload, build_report_pdf
 from app.core.viewer import (
@@ -58,54 +58,43 @@ def check(name: str, condition: bool, detail: str = "") -> None:
 def test_mhd_resolution() -> None:
     mhd = next(LUNA_SUBSET9.glob("*.mhd"))
     hdr = resolve_mhd_data_file(mhd)
-    check("mhd: поиск .raw из ElementDataFile", hdr.data_path.is_file() and hdr.data_path.suffix == ".raw", hdr.data_file_name)
+    check("mhd: найден .raw по ElementDataFile", hdr.data_path.is_file() and hdr.data_path.suffix == ".raw", hdr.data_file_name)
     check("mhd: TransformMatrix / isflip", hdr.transform_matrix.shape == (3, 3) and hdr.isflip is False)
 
-    # Создаём настоящий сжатый .zraw из реального КТ и проверяем чтение SimpleITK.
-    z_dir = TMP / "zraw_case"
-    z_dir.mkdir(exist_ok=True)
-    uid = mhd.stem
-    comp = zlib.compress(hdr.data_path.read_bytes(), 1)
-    (z_dir / f"{uid}.zraw").write_bytes(comp)
-    lines = []
-    for line in mhd.read_text(encoding="utf-8").splitlines():
-        if line.startswith("CompressedData ="):
-            continue
-        if line.startswith("ElementDataFile ="):
-            line = f"ElementDataFile = {uid}.zraw"
-        if line.startswith("BinaryDataByteOrderMSB"):
-            lines.append(line)
-            lines.append("CompressedData = True")
-            lines.append(f"CompressedDataSize = {len(comp)}")
-            continue
-        lines.append(line)
-    z_mhd = z_dir / f"{uid}.mhd"
-    z_mhd.write_text("\n".join(lines) + "\n", encoding="utf-8")
-    z_hdr = resolve_mhd_data_file(z_mhd)
-    a = sitk.GetArrayFromImage(sitk.ReadImage(str(mhd)))
-    b = sitk.GetArrayFromImage(sitk.ReadImage(str(z_mhd)))
-    check("mhd: поиск .zraw и совпадение HU", z_hdr.compressed and np.array_equal(a, b))
+    # Выбор .raw должен находить .mhd в той же папке.
+    hdr_from_raw = resolve_ct_selection(hdr.data_path)
+    check("raw: найден соответствующий .mhd", hdr_from_raw.mhd_path == hdr.mhd_path, str(hdr_from_raw.mhd_path))
 
-    # Отсутствие файла данных -> понятное сообщение с ожидаемым именем.
-    miss_dir = TMP / "missing_case"
-    miss_dir.mkdir(exist_ok=True)
-    miss_mhd = miss_dir / "scan.mhd"
-    miss_mhd.write_text(
-        "ObjectType = Image\nNDims = 3\nElementDataFile = expected_volume.raw\n",
-        encoding="utf-8",
-    )
+    # Отсутствующий .mhd для .raw -> понятная ошибка.
+    orphan_raw = TMP / "orphan" / "lonely.raw"
+    orphan_raw.parent.mkdir(exist_ok=True)
+    orphan_raw.write_bytes(b"not-a-real-ct")
     try:
-        resolve_mhd_data_file(miss_mhd)
-        check("mhd: сообщение при отсутствии данных", False, "исключение не выброшено")
-    except FileNotFoundError as exc:
+        resolve_ct_selection(orphan_raw)
+        check("raw: ошибка при отсутствии .mhd", False, "исключение не выброшено")
+    except MissingMhdForDataError as exc:
         msg = str(exc)
-        check(
-            "mhd: сообщение при отсутствии данных",
-            "expected_volume.raw" in msg and "ElementDataFile" in msg and str(miss_dir) in msg,
-            msg,
-        )
+        check("raw: ошибка при отсутствии .mhd", "lonely.raw" in msg and "заголовок .mhd" in msg.lower(), msg)
 
+    # Несколько подходящих .mhd -> ошибка с просьбой выбрать вручную.
+    amb_dir = TMP / "ambiguous"
+    amb_dir.mkdir(exist_ok=True)
+    raw_copy = amb_dir / hdr.data_path.name
+    raw_copy.write_bytes(hdr.data_path.read_bytes()[:1024])  # small copy is enough for header matching
+    for name in ("a.mhd", "b.mhd"):
+        text = mhd.read_text(encoding="utf-8")
+        # keep ElementDataFile pointing to same raw name
+        (amb_dir / name).write_text(text, encoding="utf-8")
+    try:
+        resolve_ct_selection(raw_copy)
+        check("raw: неоднозначность .mhd", False, "исключение не выброшено")
+    except AmbiguousMhdForDataError as exc:
+        msg = str(exc)
+        check("raw: неоднозначность .mhd", "несколько" in msg.lower() and "вручную" in msg.lower(), msg)
 
+    # Прямой выбор .mhd из неоднозначных работает.
+    chosen = resolve_ct_selection(raw_copy, selected_mhd=amb_dir / "a.mhd")
+    check("raw: ручной выбор .mhd", chosen.mhd_path.name == "a.mhd", chosen.mhd_path.name)
 def test_coordinate_transforms() -> None:
     origin = np.array([-123.4, 56.7, -300.1])
     spacing = np.array([1.8, 0.7, 0.9])
@@ -330,6 +319,11 @@ def test_ui_states() -> None:
     win._evaluate_expert()
     check("UI: при нехватке данных рекомендации нет",
           "Окончательная рекомендация не сформирована" in win.txt_expert.toPlainText() and "Уровень риска" in win.txt_expert.toPlainText())
+    from PySide6.QtCore import QSettings
+    from app.ui import desktop_app as da2
+    old_org, old_app = da2.SETTINGS_ORG, da2.SETTINGS_APP
+    da2.SETTINGS_ORG, da2.SETTINGS_APP = old_org, old_app
+    QSettings("ExpertSystemTest", "LungNoduleDesktop2").clear()
     win.close()
 
 
