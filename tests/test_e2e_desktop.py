@@ -138,17 +138,19 @@ def main() -> int:
           all(0 <= original_voxel[i] < vol.shape[i] for i in range(3)),
           f"воксель zyx={np.round(original_voxel, 1).tolist()}, форма={vol.shape}")
 
-    # Подтверждение, исправление размера, экспертный вывод, PDF.
-    win.table.cellWidget(0, 1).setCurrentIndex(1)
-    win.table.item(0, 4).setText("8.20")
-    win._on_cell_changed(0, 4)
-    win.expert_type.setCurrentIndex(1)
-    win.expert_count.setCurrentIndex(1)
-    win.expert_risk.setCurrentIndex(2)
-    win.expert_size.setValue(8.2)
+    # Подтверждение, исправление размера в карточке, экспертный вывод, PDF.
+    win.table.cellWidget(0, 2).setCurrentIndex(1)
+    cid = str(dets.iloc[0]["candidate_id"])
+    win._jump_to_candidate(cid)
+    win.card_diameter.setValue(8.2)
+    win.card_type.set_current_code("solid")
+    win._on_card_field_changed()
+    win.expert_risk.set_current_code("high")
     win.expert_age.setValue(62)
-    win._evaluate_expert()
-    check("UI: экспертный вывод сработал", "Рекомендация:" in win.txt_expert.toPlainText())
+    win.chk_review_complete.setChecked(True)
+    check("UI: экспертный вывод сработал из подтверждённой карточки",
+          "Рекомендация:" in win.txt_expert.toPlainText(),
+          win.txt_expert.toPlainText()[:180])
 
     payload = build_report_payload(
         source_path=result["case"].source_path,
@@ -162,6 +164,7 @@ def main() -> int:
         expert_result=win._expert_result,
         disclaimer=DISCLAIMER,
         limitations=["Проверка врачом обязательна."],
+        result_signature=win._expert_signature,
     )
     pdf = build_report_pdf(payload)
     (TMP / "e2e_report.pdf").write_bytes(pdf)

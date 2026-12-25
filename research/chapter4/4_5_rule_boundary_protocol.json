@@ -1,0 +1,58 @@
+{
+  "case_type": "учебный (задан в интерфейсе, не из КТ и не от модели DPN-26)",
+  "age_years": 62,
+  "nodule_count": 1,
+  "nodule_type": "solid",
+  "risk_level": "low",
+  "exclusions": {
+    "lung_cancer_screening": false,
+    "known_primary_cancer": false,
+    "immunocompromised": false
+  },
+  "review_complete": true,
+  "input_widget": "SizeSpinBox (2 decimals, step 0.1): округление ввода не требуется",
+  "recalculation": "автоматическая через _on_card_field_changed -> _evaluate_expert; ручной пересчёт не вызывался",
+  "before_6mm": {
+    "entered_size_mm": 5.99,
+    "entered_size_text": "5,99",
+    "table_physician_size_mm": "5.99",
+    "status": "accepted",
+    "nodule_type": "solid",
+    "age_years": 62,
+    "risk_level": "low",
+    "exclusions": {
+      "lung_cancer_screening": false,
+      "known_primary_cancer": false,
+      "immunocompromised": false
+    },
+    "review_complete": true,
+    "rule_id": "gt0002",
+    "recommendation": "Рутинное наблюдение не требуется.",
+    "rule_name": "Солидный, одиночный или множественный, низкий риск, <6 мм",
+    "conclusion_label": "Окончательный вывод",
+    "signature": "4b8e75bd9147",
+    "screen_text": "Характер вывода: Окончательный вывод\nСтатус: Рекомендация сформирована\nРекомендация: Рутинное наблюдение не требуется.\nСработавшее правило: gt0002 — Солидный, одиночный или множественный, низкий риск, <6 мм\nОбъяснение: Окончательный вывод (просмотр завершён). Подтверждено узелков: 1 (Одиночный): t1 (Учебный случай): Солидный, 5.99 мм (<6 мм). Одиночный подтверждённый узелок: категория размера берётся из его карточки. Применены признаки: тип — Солидный, категория размера — <6 мм, клинический риск — Низкий. Сработало правило gt0002 («Солидный, одиночный или множественный, низкий риск, <6 мм»): Солидный узел <6 мм при низком риске (одиночный или множественные): рутинное наблюдение не требуется.\nИсточник правил: Fleischner_Society_Guidelines_for_Incidental_Pulmonary_Nodules.v1, версия: v1 (local LNDB GDL2 file)\nПодпись расчёта (экран = PDF): 4b8e75bd9147"
+  },
+  "at_6mm": {
+    "entered_size_mm": 6.0,
+    "entered_size_text": "6,00",
+    "table_physician_size_mm": "6.00",
+    "status": "accepted",
+    "nodule_type": "solid",
+    "age_years": 62,
+    "risk_level": "low",
+    "exclusions": {
+      "lung_cancer_screening": false,
+      "known_primary_cancer": false,
+      "immunocompromised": false
+    },
+    "review_complete": true,
+    "rule_id": "gt0014",
+    "recommendation": "КТ через 6–12 месяцев, затем рассмотреть КТ через 18–24 месяца.",
+    "rule_name": "Солидный, одиночный, 6–8 мм, любой риск",
+    "conclusion_label": "Окончательный вывод",
+    "signature": "72d56a986d9d",
+    "screen_text": "Характер вывода: Окончательный вывод\nСтатус: Рекомендация сформирована\nРекомендация: КТ через 6–12 месяцев, затем рассмотреть КТ через 18–24 месяца.\nСработавшее правило: gt0014 — Солидный, одиночный, 6–8 мм, любой риск\nОбъяснение: Окончательный вывод (просмотр завершён). Подтверждено узелков: 1 (Одиночный): t1 (Учебный случай): Солидный, 6 мм (6–8 мм). Одиночный подтверждённый узелок: категория размера берётся из его карточки. Применены признаки: тип — Солидный, категория размера — 6–8 мм, клинический риск — Низкий. Сработало правило gt0014 («Солидный, одиночный, 6–8 мм, любой риск»): Одиночный солидный узел 6-8 мм (низкий или высокий риск): КТ через 6-12 мес, затем рассмотреть КТ через 18-24 мес.\nИсточник правил: Fleischner_Society_Guidelines_for_Incidental_Pulmonary_Nodules.v1, версия: v1 (local LNDB GDL2 file)\nПодпись расчёта (экран = PDF): 72d56a986d9d"
+  },
+  "screenshot": "screenshots/03_rule_boundary.png"
+}

@@ -1,6 +1,7 @@
 ﻿"""Генерация PDF-отчёта на русском языке со встроенным кириллическим шрифтом."""
 from __future__ import annotations
 
+import math as _math
 from io import BytesIO
 from pathlib import Path
 from typing import Any
@@ -108,21 +109,44 @@ def _table(data, col_widths=None, header=True, font=_FONT_REGULAR, bold=_FONT_BO
 
 
 STATUS_RU = {
-    "pending": "не проверен",
-    "accepted": "подтверждён",
-    "rejected": "отклонён",
+    "pending": "Не проверен",
+    "accepted": "Подтверждён",
+    "rejected": "Отклонён",
 }
+
+UNKNOWN = "Не указано"
 
 
 def _status_ru(value: Any) -> str:
-    return STATUS_RU.get(str(value), str(value or "не проверен"))
+    return STATUS_RU.get(str(value), str(value or UNKNOWN))
 
 
 def _fmt_float(value: Any, digits: int = 2) -> str:
     try:
-        return f"{float(value):.{digits}f}"
+        num = float(value)
     except (TypeError, ValueError):
-        return "—"
+        return UNKNOWN
+    if not _math.isfinite(num):
+        return UNKNOWN
+    return f"{num:.{digits}f}"
+
+
+def _fmt_str(value: Any) -> str:
+    if value is None or value == "":
+        return UNKNOWN
+    try:
+        if not _math.isfinite(float(value)):
+            return UNKNOWN
+    except (TypeError, ValueError):
+        pass
+    return str(value)
+
+
+def _source_ru(value: Any) -> str:
+    text = str(value or "")
+    if "врач" in text.lower():
+        return "Добавлен врачом"
+    return text or "DPN-26 (DeepLung)"
 
 
 def build_report_payload(
@@ -138,6 +162,7 @@ def build_report_payload(
     expert_result: dict[str, Any],
     disclaimer: str,
     limitations: list[str],
+    result_signature: str = "",
 ) -> dict[str, Any]:
     """Assemble a Russian report payload from the current session state."""
     return {
@@ -152,11 +177,13 @@ def build_report_payload(
             "checkpoint": checkpoint_meta.get("checkpoint", ""),
             "config": checkpoint_meta.get("config", ""),
             "device": checkpoint_meta.get("device", ""),
+            "result_signature": result_signature,
         },
         "findings": detections,
         "expert": expert_result,
         "expert_inputs": expert_inputs,
         "expert_source": expert_result.get("source", {}),
+        "result_signature": result_signature,
         "limitations": limitations,
     }
 
@@ -203,79 +230,95 @@ def build_report_pdf(payload: dict[str, Any]) -> bytes:
 
     findings = payload.get("findings", [])
     confirmed = [f for f in findings if f.get("review_status") == "accepted"]
-    story.append(Paragraph("2. Подтверждённые находки", styles["Heading2"]))
+    story.append(Paragraph("2. Карточки находок и подтверждённые измерения", styles["Heading2"]))
     story.append(_p(
-        "Оценка модели (score) — выход детектора DeepLung после постобработки; "
-        "это НЕ вероятность рака и НЕ диагноз. К подтверждённым относятся только кандидаты, "
-        "отмеченные пользователем как «подтверждён».",
+        "Исходные координаты, диаметр и оценка DPN-26 сохранены отдельно от подтверждённого врачом "
+        "размера, типа узелка и комментария. Оценка модели (score) — выход детектора DeepLung после "
+        "постобработки; это НЕ вероятность рака и НЕ диагноз. В экспертном расчёте участвуют только "
+        "карточки со статусом «Подтверждён».",
         styles["SmallGrey"],
     ))
     story.append(Spacer(1, 1 * mm))
-    f_header = ["ID", "Статус", "Оценка модели", "Размер модели, мм", "Размер (врач), мм", "Координаты X/Y/Z, мм", "Комментарий"]
-    widths = [10 * mm, 22 * mm, 20 * mm, 22 * mm, 22 * mm, 38 * mm, 46 * mm]
+
+    def _type_ru(value: Any) -> str:
+        return RU_FIELD_VALUE.get(str(value), _fmt_str(value))
+
+    conf_header = ["ID", "Источник", "Размер (врач), мм", "Тип узелка", "Признак", "Координаты X/Y/Z, мм", "Комментарий"]
+    conf_widths = [10 * mm, 24 * mm, 21 * mm, 18 * mm, 27 * mm, 36 * mm, 44 * mm]
     if confirmed:
-        rows = [f_header]
+        rows = [conf_header]
         for f in confirmed:
             rows.append([
-                f.get("candidate_id", ""),
-                _status_ru(f.get("review_status")),
-                _fmt_float(f.get("score"), 4),
-                _fmt_float(f.get("diameter_mm")),
+                _fmt_str(f.get("candidate_id")),
+                _source_ru(f.get("source")),
                 _fmt_float(f.get("physician_diameter_mm")),
+                _type_ru(f.get("nodule_type")),
+                _type_ru(f.get("subsolid_features")),
                 f"({_fmt_float(f.get('coordX'))}, {_fmt_float(f.get('coordY'))}, {_fmt_float(f.get('coordZ'))})",
-                f.get("physician_comment", "") or "—",
+                _fmt_str(f.get("physician_comment")),
             ])
-        story.append(_table([[_p(c, styles["Small"]) for c in row] for row in rows], col_widths=widths, font=font, bold=bold))
+        story.append(_table([[_p(c, styles["Small"]) for c in row] for row in rows], col_widths=conf_widths, font=font, bold=bold))
     else:
-        story.append(_p("Подтверждённых находок нет (проверка специалистом не выполнена либо кандидаты отсутствуют).", styles["Small"]))
+        story.append(_p("Подтверждённых находок нет: рекомендация по ведению узелка не формируется.", styles["Small"]))
     story.append(Spacer(1, 2 * mm))
 
-    story.append(Paragraph("Все кандидаты нейросетевого модуля", styles["Heading3"]))
+    story.append(Paragraph("Все находки (включая отклонённые и не проверенные)", styles["Heading3"]))
+    all_header = ["ID", "Источник", "Статус", "Оценка модели", "Размер модели, мм", "Размер (врач), мм", "Координаты X/Y/Z, мм", "Комментарий"]
+    all_widths = [10 * mm, 22 * mm, 22 * mm, 18 * mm, 21 * mm, 21 * mm, 34 * mm, 32 * mm]
     if findings:
-        rows = [f_header]
+        rows = [all_header]
         for f in findings:
             rows.append([
-                f.get("candidate_id", ""),
+                _fmt_str(f.get("candidate_id")),
+                _source_ru(f.get("source")),
                 _status_ru(f.get("review_status")),
                 _fmt_float(f.get("score"), 4),
                 _fmt_float(f.get("diameter_mm")),
                 _fmt_float(f.get("physician_diameter_mm")),
                 f"({_fmt_float(f.get('coordX'))}, {_fmt_float(f.get('coordY'))}, {_fmt_float(f.get('coordZ'))})",
-                f.get("physician_comment", "") or "—",
+                _fmt_str(f.get("physician_comment")),
             ])
-        story.append(_table([[_p(c, styles["Small"]) for c in row] for row in rows], col_widths=widths, font=font, bold=bold))
+        story.append(_table([[_p(c, styles["Small"]) for c in row] for row in rows], col_widths=all_widths, font=font, bold=bold))
     else:
         story.append(_p("Кандидаты отсутствуют (после порогов и фильтров модель не вернула находок).", styles["Small"]))
     story.append(Spacer(1, 3 * mm))
 
     story.append(Paragraph("3. Модуль экспертной системы (Fleischner, локальная версия LNDB v1)", styles["Heading2"]))
     expert = payload.get("expert", {})
+    signature = payload.get("result_signature") or payload.get("meta", {}).get("result_signature", "")
     expert_rows = [["Поле", "Значение"]]
     for key, label in [
         ("status", "Статус"),
+        ("conclusion_label", "Характер вывода"),
         ("recommendation", "Результат / рекомендация"),
         ("rule_id", "Идентификатор правила"),
         ("rule_name", "Название правила"),
         ("explanation", "Объяснение"),
         ("missing_fields", "Недостающие данные"),
+        ("missing_card_fields", "Недостающие поля карточек"),
         ("warnings", "Предупреждения"),
     ]:
         value = expert.get(key)
         if isinstance(value, list):
-            value = "; ".join(str(v) for v in value) if value else "Нет"
-        expert_rows.append([label, value or "—"])
+            value = "; ".join(
+                f"Карточка {v['candidate_id']}: {v['field']}" if isinstance(v, dict) else str(v)
+                for v in value
+            ) if value else "Нет"
+        expert_rows.append([label, value or UNKNOWN])
+    if signature:
+        expert_rows.append(["Подпись расчёта (экран = PDF)", signature])
     story.append(_table([[_p(c, styles["Small"]) for c in row] for row in expert_rows], col_widths=[52 * mm, 128 * mm], font=font, bold=bold))
     story.append(Spacer(1, 2 * mm))
 
     inputs = payload.get("expert_inputs", {})
-    input_rows = [["Входной признак", "Введённое значение"]]
+    input_rows = [["Входной признак", "Значение"]]
     for key, value in inputs.items():
         label = RU_FIELD_LABEL.get(key, key)
         display_value = format_input_value(key, value)
         if isinstance(value, str) and value in RU_FIELD_VALUE:
             display_value = RU_FIELD_VALUE[value]
         input_rows.append([label, display_value])
-    story.append(Paragraph("Введённые пользователем данные", styles["Heading3"]))
+    story.append(Paragraph("Данные исследования (число и признаки узелков — из подтверждённых карточек)", styles["Heading3"]))
     story.append(_table([[_p(c, styles["Small"]) for c in row] for row in input_rows], col_widths=[70 * mm, 110 * mm], font=font, bold=bold))
     story.append(Spacer(1, 2 * mm))
 
@@ -286,10 +329,13 @@ def build_report_pdf(payload: dict[str, Any]) -> bytes:
         ("guideline_version", "Версия правил"),
         ("reference", "Первоисточник"),
     ]:
-        source_rows.append([label, source.get(key, "") or "—"])
+        source_rows.append([label, source.get(key, "") or UNKNOWN])
     files = source.get("source_files", {})
     for key, value in files.items():
         source_rows.append([f"Файл правил ({key})", value])
+    basis = (source.get("applicability") or {}).get("selection_basis", {}).get("multiple_nodules")
+    if basis:
+        source_rows.append(["Выбор определяющего узелка", basis])
     story.append(Paragraph("Источник и версия правил", styles["Heading3"]))
     story.append(_table([[_p(c, styles["Small"]) for c in row] for row in source_rows], col_widths=[55 * mm, 125 * mm], font=font, bold=bold))
     story.append(Spacer(1, 3 * mm))

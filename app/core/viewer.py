@@ -27,9 +27,9 @@ STATUS_COLORS = {
     "rejected": "#ef5350",  # отклонён — красный
 }
 STATUS_LABELS = {
-    "pending": "не проверен",
-    "accepted": "подтверждён",
-    "rejected": "отклонён",
+    "pending": "Не проверен",
+    "accepted": "Подтверждён",
+    "rejected": "Отклонён",
 }
 
 
@@ -81,6 +81,18 @@ def slice_world_center(meta: dict[str, Any], plane: str, index: int, shape: tupl
     return origin + _direction_zyx(meta) @ (voxel * spacing)
 
 
+def candidate_diameter_mm(candidate: dict[str, Any]) -> float:
+    """Радиус метки: сначала подтверждённый врачом размер, затем размер модели."""
+    for key in ("physician_diameter_mm", "diameter_mm"):
+        try:
+            value = float(candidate.get(key))
+        except (TypeError, ValueError):
+            continue
+        if np.isfinite(value) and value > 0:
+            return value
+    return 3.0
+
+
 def candidate_intersects_slice(
     candidate: dict[str, Any], meta: dict[str, Any], plane: str, index: int, shape: tuple[int, int, int]
 ) -> bool:
@@ -98,9 +110,11 @@ def candidate_intersects_slice(
     normal = normal / norm
     try:
         world = np.array([float(candidate["coordZ"]), float(candidate["coordY"]), float(candidate["coordX"])])
-        diameter = float(candidate.get("physician_diameter_mm") or candidate.get("diameter_mm") or 3.0)
     except (KeyError, TypeError, ValueError):
         return False
+    if not np.all(np.isfinite(world)):
+        return False
+    diameter = candidate_diameter_mm(candidate)
     radius = max(diameter, 0.0) / 2.0
     spacing_mm = float(np.asarray(meta["spacing"], dtype=np.float64)[axis])
     plane_center = slice_world_center(meta, plane, index, shape)
@@ -119,9 +133,11 @@ def candidate_slices(
     for cand in candidates:
         try:
             world = np.array([float(cand["coordZ"]), float(cand["coordY"]), float(cand["coordX"])])
-            diameter = float(cand.get("physician_diameter_mm") or cand.get("diameter_mm") or 3.0)
         except (KeyError, TypeError, ValueError):
             continue
+        if not np.all(np.isfinite(world)):
+            continue
+        diameter = candidate_diameter_mm(cand)
         origin = np.asarray(meta["origin"], dtype=np.float64)
         direction = _direction_zyx(meta)
         voxel = (np.linalg.inv(direction) @ (world - origin)) / np.asarray(meta["spacing"], dtype=np.float64)
@@ -148,6 +164,71 @@ class Marker:
     status: str
 
 
+@dataclass
+class SliceGeometry:
+    """Геометрия отображения 2D-среза на холсте (для точного преобразования клика)."""
+
+    offset_x: float
+    offset_y: float
+    px_scale_x: float
+    px_scale_y: float
+    pixmap_width: int
+    pixmap_height: int
+    width: int
+    height: int
+
+
+def compute_slice_geometry(
+    volume_shape: tuple[int, int, int],
+    plane: str,
+    target_width: int,
+    target_height: int,
+) -> SliceGeometry:
+    """Вычислить смещение и масштаб изображения среза на холсте."""
+    axis = PLANE_AXIS[plane]
+    in_plane = [i for i in range(3) if i != axis]
+    h, w = int(volume_shape[in_plane[0]]), int(volume_shape[in_plane[1]])
+    scale = min(max(1, target_width) / w, max(1, target_height) / h)
+    disp_w, disp_h = max(1, int(round(w * scale))), max(1, int(round(h * scale)))
+    return SliceGeometry(
+        offset_x=(target_width - disp_w) // 2,
+        offset_y=(target_height - disp_h) // 2,
+        px_scale_x=disp_w / w,
+        px_scale_y=disp_h / h,
+        pixmap_width=disp_w,
+        pixmap_height=disp_h,
+        width=max(1, target_width),
+        height=max(1, target_height),
+    )
+
+
+def display_xy_to_voxel_zyx(
+    display_x: float,
+    display_y: float,
+    geometry: SliceGeometry,
+    plane: str,
+    index: int,
+    volume_shape: tuple[int, int, int],
+) -> np.ndarray:
+    """Обратное преобразование: точка на отображённом срезе -> воксель (z, y, x)."""
+    col = (display_x - geometry.offset_x) / geometry.px_scale_x
+    row = (display_y - geometry.offset_y) / geometry.px_scale_y
+    axis = PLANE_AXIS[plane]
+    voxel = np.zeros(3, dtype=np.float64)
+    voxel[axis] = float(index)
+    if plane == "axial":
+        voxel[1], voxel[2] = row, col
+    elif plane == "coronal":
+        voxel[0], voxel[2] = float(volume_shape[0] - 1) - row, col
+        voxel[1] = float(index)
+    else:  # sagittal
+        voxel[0], voxel[1] = float(volume_shape[0] - 1) - row, col
+        voxel[2] = float(index)
+    for i in range(3):
+        voxel[i] = float(np.clip(voxel[i], 0, volume_shape[i] - 1))
+    return voxel
+
+
 def render_slice_pixmap(
     volume_zyx: np.ndarray,
     meta: dict[str, Any],
@@ -167,22 +248,21 @@ def render_slice_pixmap(
     rgb = np.repeat(u8[..., np.newaxis], 3, axis=2)
     image = QImage(rgb.data, w, h, 3 * w, QImage.Format_RGB888).copy()
 
-    scale = min(target_width / w, target_height / h)
-    disp_w, disp_h = max(1, int(round(w * scale))), max(1, int(round(h * scale)))
+    geom = compute_slice_geometry(volume_zyx.shape, plane, target_width, target_height)
+    disp_w, disp_h = geom.pixmap_width, geom.pixmap_height
     pixmap = QPixmap.fromImage(image).scaled(disp_w, disp_h, Qt.KeepAspectRatio, Qt.SmoothTransformation)
-    offset_x = (target_width - pixmap.width()) // 2
-    offset_y = (target_height - pixmap.height()) // 2
+    offset_x, offset_y = geom.offset_x, geom.offset_y
 
-    canvas = QPixmap(max(1, target_width), max(1, target_height))
+    canvas = QPixmap(geom.width, geom.height)
     canvas.fill(QColor("#10141a"))
     painter = QPainter(canvas)
-    painter.drawPixmap(offset_x, offset_y, pixmap)
+    painter.drawPixmap(int(offset_x), int(offset_y), pixmap)
 
     shape = volume_zyx.shape
     spacing = np.asarray(meta["spacing"], dtype=np.float64)
     # Масштаб по каждой оси с учётом сохраняющего пропорции масштабирования.
-    px_scale_x = pixmap.width() / w
-    px_scale_y = pixmap.height() / h
+    px_scale_x = geom.px_scale_x
+    px_scale_y = geom.px_scale_y
     markers: list[Marker] = []
 
     for cand in candidates:
@@ -194,7 +274,9 @@ def render_slice_pixmap(
         color = QColor(STATUS_COLORS.get(status, STATUS_COLORS["pending"]))
         try:
             world = np.array([float(cand["coordZ"]), float(cand["coordY"]), float(cand["coordX"])])
-            diameter = float(cand.get("physician_diameter_mm") or cand.get("diameter_mm") or 3.0)
+            if not np.all(np.isfinite(world)):
+                continue
+            diameter = candidate_diameter_mm(cand)
             voxel = world_to_original_voxel(world, meta)[0]
         except (KeyError, TypeError, ValueError, np.linalg.LinAlgError):
             continue

@@ -1,0 +1,44 @@
+{
+  "saved_protocol": {
+    "source": "expert_system_report.md (разд. 11.1), tests/compare_deeplung_adapter.py",
+    "seriesuid": "1.3.6.1.4.1.14519.5.2.1.6279.6001.100225287222365663678666836860",
+    "device": "cpu",
+    "max_candidates": null,
+    "direct_count": 46,
+    "adapter_count": 46,
+    "exact_match_after_round6": true,
+    "direct_timing_s": 146.955,
+    "adapter_timing_s": 146.594,
+    "numeric_deviation_measured": false
+  },
+  "fresh_measurement": {
+    "seriesuid": "1.3.6.1.4.1.14519.5.2.1.6279.6001.100225287222365663678666836860",
+    "device": "cpu",
+    "params": {
+      "side_len": 144,
+      "margin": 32,
+      "batch_size": 1,
+      "amp": false,
+      "det_thresh": -1.5,
+      "nms_threshold": 0.1,
+      "min_diameter": 3.0,
+      "max_candidates": null
+    },
+    "precision": "округление до 6 знаков после запятой + измерение максимального модуля разности по исходным float64",
+    "direct_count": 46,
+    "adapter_count": 46,
+    "exact_match_after_round6": true,
+    "max_abs_deviation": {
+      "coordX": 0.0,
+      "coordY": 0.0,
+      "coordZ": 0.0,
+      "probability": 0.0,
+      "diameter_mm": 0.0
+    },
+    "direct_timing_s": 116.5002158999996,
+    "adapter_timing_s": 113.17684269999882,
+    "timing_delta_s": 3.3233732000007876,
+    "weights": "DeepLung/experiments/deeplung_dpn26/holdout/last.pt (общий для обоих запусков)",
+    "config": "DeepLung/configs/luna16_dpn26.json (общий для обоих запусков)"
+  }
+}

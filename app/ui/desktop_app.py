@@ -1,6 +1,7 @@
 """Графическое приложение Windows (PySide6) для модуля экспертной системы."""
 from __future__ import annotations
 
+import hashlib
 import json
 from datetime import datetime
 from pathlib import Path
@@ -53,7 +54,12 @@ from app.core.config import (
     DISCLAIMER,
 )
 from app.core.deeplung_runner import world_to_original_voxel
-from app.core.fleischner import evaluate_fleischner, localize_rule_result
+from app.core.fleischner import (
+    CARD_FIELD_LABEL,
+    RU_FIELD_LABEL,
+    evaluate_study,
+    localize_rule_result,
+)
 from app.core.mhd import (
     AmbiguousMhdForDataError,
     MissingMhdForDataError,
@@ -64,22 +70,35 @@ from app.core.mhd import (
 from app.core.report import build_report_payload, build_report_pdf
 from app.core.viewer import (
     candidate_slices,
+    compute_slice_geometry,
     default_hu_window_stats,
+    display_xy_to_voxel_zyx,
     Marker,
     PLANE_AXIS,
     PLANE_LABELS,
     render_slice_pixmap,
+    SliceGeometry,
     STATUS_COLORS,
     STATUS_LABELS,
 )
 
-STATUS_OPTIONS = ["На проверке", "Подтверждено", "Отклонено"]
+STATUS_OPTIONS = ["Не проверен", "Подтверждён", "Отклонён"]
 STATUS_KEYS = ["pending", "accepted", "rejected"]
+SOURCE_DPN26 = "DPN-26 (DeepLung)"
+SOURCE_PHYSICIAN = "Добавлен врачом"
+NODULE_TYPE_OPTIONS = [("Не указано", None), ("Солидный", "solid"), ("Субсолидный", "subsolid")]
+SUBSOLID_OPTIONS = [
+    ("Не указано", None),
+    ("Чистое матовое стекло", "ground_glass"),
+    ("Частично солидный", "part_solid"),
+]
+RISK_OPTIONS = [("Не указано", None), ("Низкий", "low"), ("Высокий", "high")]
 LIMITATIONS = [
     "Исследовательский прототип; не является клиническим диагнозом или системой поддержки.",
     "Модель обучена на LUNA16; обобщаемость на другие данные не гарантирована.",
     "Экспертный модуль покрывает только 11 правил детального LNDB Fleischner v1 (2017).",
-    "Не покрыты: пациенты с фиброзом/иммунодефицитом/известным раком лёгких, перигиссуральные/плевральные узлы, скрининг, множественные (>1) узлы.",
+    "Не покрыты: пациенты с фиброзом/иммунодефицитом/известным раком лёгких, перигиссуральные/плевральные узлы и скрининг.",
+    "При нескольких узелках определяющий (наиболее подозрительный) узелок указывает врач; автоматический выбор по диаметру или оценке DPN-26 не применяется.",
     "Терминология, порог и рекомендации требуют проверки врачом.",
 ]
 
@@ -315,21 +334,31 @@ class CandidateSlider(QSlider):
 
 
 class ClickableSliceLabel(QLabel):
-    """Отображение среза с обработкой клика по метке кандидата."""
+    """Отображение среза: клик по метке кандидата или выбор точки нового узелка."""
 
     marker_clicked = Signal(str)
+    slice_clicked = Signal(float, float)
     wheel_delta = Signal(int)
 
     def __init__(self, parent=None) -> None:
         super().__init__(parent)
         self.markers: list[Marker] = []
+        self.point_picking = False
         self.setAlignment(Qt.AlignCenter)
         self.setMinimumSize(360, 360)
         self.setStyleSheet("background-color: #10141a; color: #FFFFFF; border: 1px solid #44505E; border-radius: 4px;")
         self.setFocusPolicy(Qt.StrongFocus)
 
+    def set_point_picking(self, enabled: bool) -> None:
+        self.point_picking = bool(enabled)
+        self.setCursor(Qt.CursorShape.CrossCursor if self.point_picking else Qt.CursorShape.ArrowCursor)
+
     def mousePressEvent(self, event) -> None:  # noqa: N802
         pos = event.position().toPoint()
+        if self.point_picking:
+            self.slice_clicked.emit(float(pos.x()), float(pos.y()))
+            super().mousePressEvent(event)
+            return
         best: Marker | None = None
         best_dist = float("inf")
         for marker in self.markers:
@@ -381,9 +410,16 @@ class ExpertComboBox(QComboBox):
 
     def __init__(self, items: list[tuple[str, str | None]], parent=None) -> None:
         super().__init__(parent)
+        self._codes: list[str | None] = []
+        self.set_items(items)
+
+    def set_items(self, items: list[tuple[str, str | None]]) -> None:
+        self.blockSignals(True)
+        self.clear()
         for label, _code in items:
             self.addItem(label)
         self._codes = [code for _label, code in items]
+        self.blockSignals(False)
 
     def current_code(self) -> str | None:
         return self._codes[self.currentIndex()]
@@ -680,7 +716,11 @@ class DesktopWindow(QMainWindow):
         self._slice_index = 0
         self._current_candidate_id: str | None = None
         self._expert_result: dict[str, Any] | None = None
+        self._expert_signature: str = ""
         self._updating_table = False
+        self._updating_card = False
+        self._updating_leading = False
+        self._adding_nodule = False
         self._selected_mhd: Path | None = None
         self._show_markers = True
         self._fullscreen_dialog: FullscreenViewerDialog | None = None
@@ -851,7 +891,13 @@ class DesktopWindow(QMainWindow):
         self.btn_toggle_markers.setMinimumWidth(140)
         self.btn_toggle_markers.toggled.connect(self._on_markers_toggled)
         action_row.addWidget(self.btn_toggle_markers)
-        self.btn_fullscreen = QPushButton("Во весь экран")
+        self.btn_add_nodule = QPushButton("Добавить узелок на срезе")
+        self.btn_add_nodule.setObjectName("secondary")
+        self.btn_add_nodule.setCheckable(True)
+        self.btn_add_nodule.setEnabled(False)
+        self.btn_add_nodule.toggled.connect(self._on_add_nodule_toggled)
+        action_row.addWidget(self.btn_add_nodule)
+        self.btn_fullscreen = QPushButton(" Во весь экран ")
         self.btn_fullscreen.clicked.connect(self._open_fullscreen_viewer)
         action_row.addWidget(self.btn_fullscreen)
         action_row.addStretch(1)
@@ -860,11 +906,13 @@ class DesktopWindow(QMainWindow):
         self.slice_label = ClickableSliceLabel()
         self.slice_label.setText("Запустите анализ, чтобы посмотреть срезы КТ")
         self.slice_label.marker_clicked.connect(self._jump_to_candidate)
+        self.slice_label.slice_clicked.connect(self._on_slice_clicked)
         self.slice_label.wheel_delta.connect(self._step_slice)
         vl.addWidget(self.slice_label, 1)
         self.lbl_legend = QLabel(
-            "Цвет метки: оранжевый — на проверке, зелёный — подтверждён, красный — отклонён. "
-            "Нажмите на метку или кнопку в строке для перехода к кандидату."
+            "Цвет метки: жёлтый — не проверен, зелёный — подтверждён, красный — отклонён. "
+            "Нажмите на метку или кнопку «К срезу» для перехода к карточке. "
+            "«Добавить узелок на срезе» — укажите точку на КТ для находки, пропущенной детектором."
         )
         self.lbl_legend.setWordWrap(True)
         self.lbl_legend.setObjectName("muted")
@@ -896,18 +944,17 @@ class DesktopWindow(QMainWindow):
         nlay.addWidget(self.lbl_nn_meta)
         lay.addWidget(nn_box)
 
-        # --- Список кандидатов ---
-        cand_box = QGroupBox("Список кандидатов")
+        # --- Единые карточки узелков (таблица) ---
+        cand_box = QGroupBox("Карточки узелков (кандидаты и находки врача)")
         cl = QVBoxLayout(cand_box)
         cl.setSpacing(4)
-        self.table = QTableWidget(0, 8)
+        self.table = QTableWidget(0, 10)
         self.table.setHorizontalHeaderLabels([
-            "ID", "Статус", "Оценка модели", "Размер модели, мм",
-            "Размер (врач), мм", "X / Y / Z, мм", "Комментарий", "Переход",
+            "ID", "Источник", "Статус", "Оценка модели", "Размер модели, мм",
+            "Размер (врач), мм", "Тип / признак", "X / Y / Z, мм", "Комментарий", "Переход",
         ])
         self.table.horizontalHeader().setStretchLastSection(False)
-        header = self.table.horizontalHeader()
-        for col, width in enumerate([42, 110, 85, 95, 100, 145, 150, 62]):
+        for col, width in enumerate([42, 112, 105, 85, 90, 95, 130, 145, 140, 62]):
             self.table.setColumnWidth(col, width)
         self.table.setMinimumHeight(170)
         self.table.setMaximumHeight(230)
@@ -917,6 +964,54 @@ class DesktopWindow(QMainWindow):
         self.table.cellClicked.connect(self._on_cell_clicked)
         cl.addWidget(self.table)
         lay.addWidget(cand_box)
+
+        # --- Карточка выбранного узелка ---
+        card_box = QGroupBox("Карточка узелка")
+        klay = QVBoxLayout(card_box)
+        klay.setSpacing(4)
+        self.lbl_card_title = QLabel("Карточка не выбрана: выберите строку таблицы или метку на срезе.")
+        self.lbl_card_title.setWordWrap(True)
+        self.lbl_card_title.setStyleSheet("font-weight: 600;")
+        klay.addWidget(self.lbl_card_title)
+        self.lbl_card_raw = QLabel("Исходные данные DPN-26: —")
+        self.lbl_card_raw.setWordWrap(True)
+        self.lbl_card_raw.setObjectName("muted")
+        klay.addWidget(self.lbl_card_raw)
+
+        card_grid = QGridLayout()
+        card_grid.setSpacing(5)
+        self.card_status = ExpertComboBox([(lab, key) for lab, key in zip(STATUS_OPTIONS, STATUS_KEYS)])
+        self.card_diameter = SizeSpinBox()
+        self.card_type = ExpertComboBox(NODULE_TYPE_OPTIONS)
+        self.card_subsolid = ExpertComboBox(SUBSOLID_OPTIONS)
+        self.card_comment = QLineEdit()
+        self.card_comment.setPlaceholderText("Комментарий врача (не указан)")
+        self.chk_card_leading = QCheckBox("Ведущий (наиболее подозрительный)")
+        self.chk_card_leading.setToolTip(
+            "Указать врачом при нескольких узелках разных категорий размера. "
+            "Система не выбирает определяющий узелок по максимальному диаметру или оценке DPN-26."
+        )
+        card_grid.addWidget(QLabel("Статус:"), 0, 0)
+        card_grid.addWidget(self.card_status, 0, 1)
+        card_grid.addWidget(QLabel("Размер (врач), мм:"), 0, 2)
+        card_grid.addWidget(self.card_diameter, 0, 3)
+        card_grid.addWidget(QLabel("Тип узелка:"), 1, 0)
+        card_grid.addWidget(self.card_type, 1, 1)
+        card_grid.addWidget(QLabel("Признак (субсолидный):"), 1, 2)
+        card_grid.addWidget(self.card_subsolid, 1, 3)
+        card_grid.addWidget(QLabel("Комментарий:"), 2, 0)
+        card_grid.addWidget(self.card_comment, 2, 1, 1, 2)
+        card_grid.addWidget(self.chk_card_leading, 2, 3)
+        klay.addLayout(card_grid)
+
+        self.card_status.currentIndexChanged.connect(self._on_card_field_changed)
+        self.card_diameter.valueChanged.connect(self._on_card_field_changed)
+        self.card_type.currentIndexChanged.connect(self._on_card_field_changed)
+        self.card_subsolid.currentIndexChanged.connect(self._on_card_field_changed)
+        self.card_comment.textChanged.connect(self._on_card_comment_changed)
+        self.chk_card_leading.toggled.connect(self._on_card_leading_toggled)
+        self._set_card_editing_enabled(False)
+        lay.addWidget(card_box)
 
         # --- Дополнительные настройки (свёрнуты по умолчанию) ---
         adv = CollapsibleBox("Дополнительные настройки")
@@ -966,39 +1061,28 @@ class DesktopWindow(QMainWindow):
         expert_box = QGroupBox("Модуль экспертной системы")
         el = QVBoxLayout(expert_box)
         el.setSpacing(5)
-        hint = QLabel(
-            "Введите клинические признаки. При недостатке данных или вне области применения "
-            "окончательная рекомендация не формируется."
+        self.lbl_expert_basis = QLabel(
+            "Число узелков, размер и морфология берутся из подтверждённых карточек; "
+            "возраст, риск и условия применимости задаются один раз на исследование."
         )
-        hint.setWordWrap(True)
-        hint.setStyleSheet("color: #555; font-size: 10px;")
-        el.addWidget(hint)
+        self.lbl_expert_basis.setWordWrap(True)
+        self.lbl_expert_basis.setStyleSheet("color: #555; font-size: 10px;")
+        el.addWidget(self.lbl_expert_basis)
 
         grid = QGridLayout()
         grid.setSpacing(5)
-        self.expert_type = ExpertComboBox([("(не выбрано)", None), ("Солидный", "solid"), ("Субсолидный", "subsolid")])
-        self.expert_count = ExpertComboBox([("(не выбрано)", None), ("Одиночный", "single"), ("Множественные", "multiple")])
-        self.expert_size = SizeSpinBox()
-        self.expert_risk = ExpertComboBox([("(не выбрано)", None), ("Низкий", "low"), ("Высокий", "high")])
-        self.expert_subsolid = ExpertComboBox([
-            ("(не выбрано)", None),
-            ("Чистое матовое стекло", "ground_glass"),
-            ("Частично солидный", "part_solid"),
-        ])
+        self.expert_risk = ExpertComboBox(RISK_OPTIONS)
         self.expert_age = ExpertSpinBox()
+        self.expert_leading = ExpertComboBox([("Не указан", None)])
+        self.chk_review_complete = QCheckBox("Просмотр находок завершён")
 
-        grid.addWidget(QLabel("Тип узелка:"), 0, 0)
-        grid.addWidget(self.expert_type, 0, 1)
-        grid.addWidget(QLabel("Число узелков:"), 0, 2)
-        grid.addWidget(self.expert_count, 0, 3)
-        grid.addWidget(QLabel("Размер узелка, мм:"), 1, 0)
-        grid.addWidget(self.expert_size, 1, 1)
-        grid.addWidget(QLabel("Уровень риска (солидный):"), 1, 2)
-        grid.addWidget(self.expert_risk, 1, 3)
-        grid.addWidget(QLabel("Признак (одиночный субсолидный):"), 2, 0)
-        grid.addWidget(self.expert_subsolid, 2, 1)
-        grid.addWidget(QLabel("Возраст, лет:"), 2, 2)
-        grid.addWidget(self.expert_age, 2, 3)
+        grid.addWidget(QLabel("Клинический риск (солидный):"), 0, 0)
+        grid.addWidget(self.expert_risk, 0, 1)
+        grid.addWidget(QLabel("Возраст, лет:"), 0, 2)
+        grid.addWidget(self.expert_age, 0, 3)
+        grid.addWidget(QLabel("Ведущий узелок:"), 1, 0)
+        grid.addWidget(self.expert_leading, 1, 1)
+        grid.addWidget(self.chk_review_complete, 1, 2, 1, 2)
         el.addLayout(grid)
 
         excl = QHBoxLayout()
@@ -1010,9 +1094,25 @@ class DesktopWindow(QMainWindow):
         excl.addWidget(self.chk_immuno)
         el.addLayout(excl)
 
-        self.btn_expert = QPushButton("Рассчитать экспертный вывод")
+        self.btn_expert = QPushButton("Обновить экспертный вывод")
         self.btn_expert.clicked.connect(self._evaluate_expert)
         el.addWidget(self.btn_expert)
+        for widget in (
+            self.expert_risk,
+            self.expert_age,
+            self.chk_review_complete,
+            self.chk_screening,
+            self.chk_primary,
+            self.chk_immuno,
+        ):
+            if isinstance(widget, ExpertSpinBox):
+                signal = widget.valueChanged
+            elif isinstance(widget, QCheckBox):
+                signal = widget.toggled
+            else:
+                signal = widget.currentIndexChanged
+            signal.connect(self._on_study_input_changed)
+        self.expert_leading.currentIndexChanged.connect(self._on_leading_combo_changed)
         lay.addWidget(expert_box)
 
         # --- Результат экспертного модуля ---
@@ -1020,7 +1120,7 @@ class DesktopWindow(QMainWindow):
         rl = QVBoxLayout(res_box)
         self.txt_expert = QPlainTextEdit()
         self.txt_expert.setReadOnly(True)
-        self.txt_expert.setMaximumHeight(160)
+        self.txt_expert.setMaximumHeight(190)
         self.txt_expert.setPlainText("Экспертный вывод не рассчитывался.")
         rl.addWidget(self.txt_expert)
         lay.addWidget(res_box)
@@ -1279,6 +1379,7 @@ class DesktopWindow(QMainWindow):
             "detections": self._detections.to_dict(orient="records") if not self._detections.empty else [],
             "expert_inputs": self._expert_inputs(),
             "expert_result": self._expert_result,
+            "result_signature": self._expert_signature,
         }
         try:
             Path(path).write_text(json.dumps(payload, ensure_ascii=False, indent=2, default=str), encoding="utf-8")
@@ -1292,6 +1393,7 @@ class DesktopWindow(QMainWindow):
         self.btn_repeat.setEnabled(not running and self._case is not None)
         self.path_edit.setEnabled(not running)
         self.btn_expert.setEnabled(not running)
+        self.btn_add_nodule.setEnabled(not running and self._case is not None)
         self.btn_report.setEnabled(not running and self._case is not None)
         self.progress.setVisible(running or self._case is not None)
 
@@ -1315,12 +1417,21 @@ class DesktopWindow(QMainWindow):
             return
         self._current_candidate_id = None
         self._expert_result = None
-        self.txt_expert.setPlainText("Экспертный вывод не рассчитывался.")
+        self._expert_signature = ""
+        self.btn_add_nodule.blockSignals(True)
+        self.btn_add_nodule.setChecked(False)
+        self.btn_add_nodule.blockSignals(False)
+        self._adding_nodule = False
+        self.slice_label.set_point_picking(False)
+        self.chk_review_complete.blockSignals(True)
+        self.chk_review_complete.setChecked(False)
+        self.chk_review_complete.blockSignals(False)
         self._update_summary()
         self._fill_table()
         self._reset_plane_and_slice()
         self._sync_marker_ui()
         self._set_running(False)
+        self._evaluate_expert()
         seg = (case.meta.get("segmentation") or {})
         seg_note = (
             "; использована резервная сегментация лёгких (точность ниже)"
@@ -1341,13 +1452,15 @@ class DesktopWindow(QMainWindow):
         QMessageBox.critical(self, "Ошибка анализа", message)
 
     def _update_summary(self) -> None:
+        self._ensure_candidate_columns()
         n = len(self._detections)
         if self._detections.empty:
             self.lbl_summary.setText("Кандидатов не обнаружено. Требуется проверка специалистом.")
         else:
+            confirmed_n = int((self._detections["review_status"] == "accepted").sum())
             self.lbl_summary.setText(
-                f"Обнаружено кандидатов: {n}. Для каждого указаны расположение, "
-                "предварительный размер и оценка модели. Требуется проверка специалистом."
+                f"Обнаружено кандидатов: {n}. Подтверждено карточек: {confirmed_n}. "
+                "Размер и морфология для эксперта — из подтверждённых карточек."
             )
         statuses = self._detections["review_status"].value_counts().to_dict() if n else {}
         counts = ", ".join(
@@ -1363,26 +1476,62 @@ class DesktopWindow(QMainWindow):
             f"Статусы кандидатов: {counts}. Оценка модели — НЕ вероятность рака и НЕ диагноз."
         )
 
-    # ---------------------------------------------------------------- Таблица кандидатов
+    # ---------------------------------------------------------------- Единая карточка узелка
+    @staticmethod
+    def _fmt_num(value: Any, digits: int = 2) -> str:
+        try:
+            num = float(value)
+        except (TypeError, ValueError):
+            return "Не указано"
+        if not np.isfinite(num):
+            return "Не указано"
+        return f"{num:.{digits}f}"
+
     def _ensure_candidate_columns(self) -> None:
         if self._detections.empty:
             self._detections = pd.DataFrame(columns=[
-                "candidate_id", "review_status", "score", "diameter_mm",
-                "physician_diameter_mm", "physician_comment",
+                "candidate_id", "source", "review_status", "score", "diameter_mm",
+                "physician_diameter_mm", "nodule_type", "subsolid_features",
+                "physician_comment", "is_leading",
                 "coordX", "coordY", "coordZ", "z_voxel", "y_voxel", "x_voxel",
             ])
         for col, default in [
+            ("source", SOURCE_DPN26),
             ("review_status", "pending"),
-            ("physician_diameter_mm", None),
+            ("score", np.nan),
+            ("diameter_mm", np.nan),
+            ("physician_diameter_mm", np.nan),
+            ("nodule_type", None),
+            ("subsolid_features", None),
             ("physician_comment", ""),
+            ("is_leading", False),
         ]:
             if col not in self._detections.columns:
                 self._detections[col] = default
+        self._detections["source"] = self._detections["source"].fillna(SOURCE_DPN26)
         self._detections["review_status"] = self._detections["review_status"].fillna("pending")
         self._detections["physician_comment"] = self._detections["physician_comment"].fillna("")
         self._detections["physician_diameter_mm"] = pd.to_numeric(
             self._detections["physician_diameter_mm"], errors="coerce"
-        ).fillna(self._detections["diameter_mm"].astype(float))
+        )
+        self._detections["diameter_mm"] = pd.to_numeric(self._detections["diameter_mm"], errors="coerce")
+        self._detections["score"] = pd.to_numeric(self._detections["score"], errors="coerce")
+        self._detections["is_leading"] = self._detections["is_leading"].fillna(False).astype(bool)
+        # Ведущий узелок может быть назначен только среди подтверждённых карточек.
+        self._detections.loc[
+            self._detections["review_status"] != "accepted", "is_leading"
+        ] = False
+        if int(self._detections["is_leading"].sum()) > 1:
+            self._detections["is_leading"] = False
+
+    def _card_text_summary(self, r: Any) -> str:
+        from app.core.fleischner import RU_FIELD_VALUE
+
+        ntype = RU_FIELD_VALUE.get(str(r.get("nodule_type") or ""), "Тип: Не указано")
+        feat = r.get("subsolid_features")
+        if feat:
+            return f"{ntype}, {RU_FIELD_VALUE.get(str(feat), str(feat))}"
+        return ntype
 
     def _fill_table(self) -> None:
         self._updating_table = True
@@ -1397,17 +1546,19 @@ class DesktopWindow(QMainWindow):
 
             combo = ExpertComboBox([(lab, key) for lab, key in zip(STATUS_OPTIONS, STATUS_KEYS)])
             combo.set_current_code(str(r.get("review_status", "pending")))
-            self.table.setCellWidget(row_idx, 1, combo)
+            self.table.setCellWidget(row_idx, 2, combo)
             combo.currentIndexChanged.connect(
                 lambda _i, idx=row_idx: self._update_status_for_row(idx)
             )
 
             for col, value, editable in [
-                (2, f"{float(r.get('score', 0)):.4f}", False),
-                (3, f"{float(r.get('diameter_mm', 0)):.2f}", False),
-                (4, f"{float(r.get('physician_diameter_mm') or 0):.2f}", True),
-                (5, f"{float(r.get('coordX', 0)):.1f} / {float(r.get('coordY', 0)):.1f} / {float(r.get('coordZ', 0)):.1f}", False),
-                (6, str(r.get("physician_comment", "") or ""), True),
+                (1, str(r.get("source") or SOURCE_DPN26), False),
+                (3, self._fmt_num(r.get("score"), 4), False),
+                (4, self._fmt_num(r.get("diameter_mm")), False),
+                (5, self._fmt_num(r.get("physician_diameter_mm")), True),
+                (6, self._card_text_summary(r), False),
+                (7, f"{self._fmt_num(r.get('coordX'), 1)} / {self._fmt_num(r.get('coordY'), 1)} / {self._fmt_num(r.get('coordZ'), 1)}", False),
+                (8, str(r.get("physician_comment", "") or ""), True),
             ]:
                 it = QTableWidgetItem(value)
                 it.setFlags(Qt.ItemIsSelectable | Qt.ItemIsEnabled | (Qt.ItemIsEditable if editable else Qt.NoItemFlags))
@@ -1415,20 +1566,26 @@ class DesktopWindow(QMainWindow):
 
             btn = QPushButton("К срезу")
             btn.clicked.connect(lambda _checked=False, cid_=cid: self._jump_to_candidate(cid_))
-            self.table.setCellWidget(row_idx, 7, btn)
+            self.table.setCellWidget(row_idx, 9, btn)
         self.table.blockSignals(False)
         self._updating_table = False
         self._highlight_row(self._current_candidate_id)
+        self._load_card(self._current_candidate_id)
+        self._refresh_leading_combo()
 
     def _update_status_for_row(self, row_idx: int) -> None:
         if self._updating_table or row_idx >= len(self._detections):
             return
-        combo = self.table.cellWidget(row_idx, 1)
+        combo = self.table.cellWidget(row_idx, 2)
         if combo is None:
             return
         self._detections.iloc[row_idx, self._detections.columns.get_loc("review_status")] = combo.current_code()
+        self._detections["is_leading"] = False
+        self._ensure_candidate_columns()
         self._update_summary()
+        self._load_card(self._current_candidate_id)
         self._render_view()
+        self._evaluate_expert()
 
     def _on_cell_changed(self, row: int, col: int) -> None:
         if self._updating_table or row >= len(self._detections):
@@ -1436,20 +1593,29 @@ class DesktopWindow(QMainWindow):
         item = self.table.item(row, col)
         if item is None:
             return
-        if col == 4:
-            try:
-                val = float(item.text().replace(",", "."))
-                if val < 0:
-                    raise ValueError
-            except ValueError:
-                self._updating_table = True
-                item.setText(f"{float(self._detections.iloc[row]['physician_diameter_mm']):.2f}")
-                self._updating_table = False
-                return
+        if col == 5:
+            text = item.text().replace(",", ".").strip()
+            if not text or text == "Не указано":
+                val: float | None = None
+            else:
+                try:
+                    val = float(text)
+                    if val < 0:
+                        raise ValueError
+                except ValueError:
+                    self._updating_table = True
+                    item.setText(self._fmt_num(self._detections.iloc[row].get("physician_diameter_mm")))
+                    self._updating_table = False
+                    self._set_status("Некорректный диаметр: введите число в мм или «Не указано».", error=True)
+                    return
             self._detections.iloc[row, self._detections.columns.get_loc("physician_diameter_mm")] = val
+            self._detections["is_leading"] = False
+            self._load_card(self._current_candidate_id)
             self._render_view()
-        elif col == 6:
+            self._evaluate_expert()
+        elif col == 8:
             self._detections.iloc[row, self._detections.columns.get_loc("physician_comment")] = item.text()
+            self._load_card(self._current_candidate_id)
 
     def _on_cell_clicked(self, row: int, _col: int) -> None:
         if 0 <= row < len(self._detections):
@@ -1468,6 +1634,245 @@ class DesktopWindow(QMainWindow):
         else:
             self.table.clearSelection()
         self.table.blockSignals(False)
+
+    def _set_card_editing_enabled(self, enabled: bool) -> None:
+        for widget in (
+            self.card_status, self.card_diameter, self.card_type,
+            self.card_subsolid, self.card_comment, self.chk_card_leading,
+        ):
+            widget.setEnabled(bool(enabled))
+
+    def _current_card_row(self) -> int | None:
+        if not self._current_candidate_id or self._detections.empty:
+            return None
+        matches = self._detections.index[
+            self._detections["candidate_id"].astype(str) == self._current_candidate_id
+        ].tolist()
+        return matches[0] if matches else None
+
+    def _load_card(self, candidate_id: str | None) -> None:
+        """Показать карточку выбранного узелка (одна запись = строка + метка + эксперт)."""
+        self._updating_card = True
+        if not candidate_id or self._detections.empty:
+            self.lbl_card_title.setText("Карточка не выбрана: выберите строку таблицы или метку на срезе.")
+            self.lbl_card_raw.setText("Исходные данные DPN-26: —")
+            self._set_card_editing_enabled(False)
+            self._updating_card = False
+            return
+        row_idx = self._current_card_row()
+        if row_idx is None:
+            self._updating_card = False
+            return
+        r = self._detections.iloc[row_idx]
+        cid = str(r["candidate_id"])
+        source = str(r.get("source") or SOURCE_DPN26)
+        self.lbl_card_title.setText(f"Карточка узелка {cid} | Источник: {source}")
+        if source == SOURCE_PHYSICIAN:
+            self.lbl_card_raw.setText(
+                f"Исходные данные DPN-26: отсутствуют (добавлен врачом) | "
+                f"Координаты X/Y/Z, мм: {self._fmt_num(r.get('coordX'), 1)} / "
+                f"{self._fmt_num(r.get('coordY'), 1)} / {self._fmt_num(r.get('coordZ'), 1)}"
+            )
+        else:
+            self.lbl_card_raw.setText(
+                f"DPN-26: оценка {self._fmt_num(r.get('score'), 4)}, размер {self._fmt_num(r.get('diameter_mm'))} мм | "
+                f"Координаты X/Y/Z, мм: {self._fmt_num(r.get('coordX'), 1)} / "
+                f"{self._fmt_num(r.get('coordY'), 1)} / {self._fmt_num(r.get('coordZ'), 1)}"
+            )
+        self.card_status.set_current_code(str(r.get("review_status", "pending")))
+        diameter = r.get("physician_diameter_mm")
+        try:
+            diam_val = float(diameter)
+            self.card_diameter.setValue(diam_val if np.isfinite(diam_val) else 0.0)
+        except (TypeError, ValueError):
+            self.card_diameter.setValue(0.0)
+        self.card_type.set_current_code(r.get("nodule_type"))
+        self.card_subsolid.set_current_code(r.get("subsolid_features"))
+        self.card_comment.blockSignals(True)
+        self.card_comment.setText(str(r.get("physician_comment") or ""))
+        self.card_comment.blockSignals(False)
+        self.chk_card_leading.setChecked(bool(r.get("is_leading")))
+        self._set_card_editing_enabled(True)
+        self._updating_card = False
+
+    def _on_card_field_changed(self, *_args: Any) -> None:
+        if self._updating_card:
+            return
+        row_idx = self._current_card_row()
+        if row_idx is None:
+            return
+        updates = {
+            "review_status": self.card_status.current_code(),
+            "physician_diameter_mm": self.card_diameter.value() if self.card_diameter.value() > 0 else None,
+            "nodule_type": self.card_type.current_code(),
+            "subsolid_features": self.card_subsolid.current_code(),
+        }
+        significant = False
+        for key, value in updates.items():
+            old = self._detections.iloc[row_idx].get(key)
+            if key == "physician_diameter_mm":
+                try:
+                    old = None if old is None or not np.isfinite(float(old)) else float(old)
+                except (TypeError, ValueError):
+                    old = None
+            if old != value:
+                significant = True
+            self._detections.iloc[row_idx, self._detections.columns.get_loc(key)] = value
+        # При изменении подтверждённого набора/измерений предыдущий выбор ведущего
+        # узелка перестаёт быть актуальным — врач указывает его заново при необходимости.
+        if significant:
+            self._detections["is_leading"] = False
+        self._ensure_candidate_columns()
+        self._refresh_leading_combo()
+        self._update_summary()
+        self._fill_table()
+        self._render_view()
+        self._evaluate_expert()
+
+    def _on_card_comment_changed(self, text: str) -> None:
+        if self._updating_card:
+            return
+        row_idx = self._current_card_row()
+        if row_idx is None:
+            return
+        self._detections.iloc[row_idx, self._detections.columns.get_loc("physician_comment")] = text
+        self._updating_table = True
+        if 0 <= row_idx < self.table.rowCount():
+            self.table.item(row_idx, 8).setText(text)
+        self._updating_table = False
+
+    def _set_leading_card(self, candidate_id: str | None) -> None:
+        if self._updating_leading:
+            return
+        self._detections["is_leading"] = False
+        if candidate_id and not self._detections.empty:
+            accepted = self._detections["review_status"] == "accepted"
+            matches = self._detections.index[
+                accepted & (self._detections["candidate_id"].astype(str) == candidate_id)
+            ].tolist()
+            if matches:
+                self._detections.iloc[matches[0], self._detections.columns.get_loc("is_leading")] = True
+        self._updating_card = True
+        self.chk_card_leading.setChecked(
+            bool(candidate_id) and self._current_candidate_id == candidate_id
+        )
+        self._updating_card = False
+        self._refresh_leading_combo()
+        self._update_summary()
+        self._fill_table()
+        self._render_view()
+        self._evaluate_expert()
+
+    def _on_card_leading_toggled(self, checked: bool) -> None:
+        if self._updating_card:
+            return
+        cid = self._current_candidate_id if checked else None
+        self._set_leading_card(cid)
+
+    def _leading_candidate_id(self) -> str | None:
+        if self._detections.empty or "is_leading" not in self._detections.columns:
+            return None
+        matches = self._detections.index[self._detections["is_leading"].astype(bool)].tolist()
+        return str(self._detections.iloc[matches[0]]["candidate_id"]) if matches else None
+
+    def _refresh_leading_combo(self) -> None:
+        confirmed = (
+            self._detections[self._detections["review_status"] == "accepted"]
+            if not self._detections.empty else self._detections
+        )
+        items: list[tuple[str, str | None]] = [("Не указан", None)]
+        for _, r in confirmed.iterrows():
+            cid = str(r["candidate_id"])
+            diam = self._fmt_num(r.get("physician_diameter_mm"))
+            items.append((f"{cid} ({diam} мм)", cid))
+        current = self._leading_candidate_id()
+        self._updating_leading = True
+        self.expert_leading.set_items(items)
+        self.expert_leading.set_current_code(current)
+        self._updating_leading = False
+
+    def _on_leading_combo_changed(self, *_args: Any) -> None:
+        if self._updating_leading:
+            return
+        self._set_leading_card(self.expert_leading.current_code())
+
+    # ---------------------------------------------------------------- Добавление узелка врачом
+    def _on_add_nodule_toggled(self, checked: bool) -> None:
+        self._adding_nodule = bool(checked)
+        self.slice_label.set_point_picking(self._adding_nodule)
+        if self._adding_nodule:
+            if self._volume_zyx is None or self._case is None:
+                self.btn_add_nodule.blockSignals(True)
+                self.btn_add_nodule.setChecked(False)
+                self.btn_add_nodule.blockSignals(False)
+                self._adding_nodule = False
+                self.slice_label.set_point_picking(False)
+                QMessageBox.information(self, "Добавить узелок", "Сначала загрузите исследование КТ.")
+                return
+            self._set_status(
+                "Режим добавления: укажите точку на срезе КТ для узелка, пропущенного детектором.",
+                error=False,
+            )
+        else:
+            self._set_status("Режим добавления выключен.", error=False)
+
+    def _on_slice_clicked(self, display_x: float, display_y: float) -> None:
+        if not self._adding_nodule or self._volume_zyx is None or self._case is None:
+            return
+        size = self.slice_label.contentsRect().size()
+        geom = compute_slice_geometry(
+            self._volume_zyx.shape, self._plane,
+            max(360, size.width() - 4), max(360, size.height() - 4),
+        )
+        voxel = display_xy_to_voxel_zyx(
+            display_x, display_y, geom, self._plane, self._slice_index, self._volume_zyx.shape
+        )
+        self.btn_add_nodule.setChecked(False)
+        self._add_manual_card(voxel)
+
+    def _add_manual_card(self, voxel_zyx: Any) -> str:
+        """Создать карточку находки, добавленной врачом (без оценки DPN-26)."""
+        if self._case is None:
+            raise RuntimeError("Исследование КТ не загружено")
+        meta = self._case.meta
+        voxel = np.asarray(voxel_zyx, dtype=np.float64).reshape(3)
+        origin = np.asarray(meta["origin"], dtype=np.float64)
+        spacing = np.asarray(meta["spacing"], dtype=np.float64)
+        direction = np.asarray(meta.get("direction", np.eye(3)), dtype=np.float64)
+        world = origin + (voxel * spacing) @ direction.T
+        existing = set(self._detections["candidate_id"].astype(str)) if not self._detections.empty else set()
+        num = 1
+        while f"m{num}" in existing:
+            num += 1
+        cid = f"m{num}"
+        row = {
+            "candidate_id": cid,
+            "source": SOURCE_PHYSICIAN,
+            "review_status": "accepted",
+            "score": np.nan,
+            "diameter_mm": np.nan,
+            "physician_diameter_mm": np.nan,
+            "nodule_type": None,
+            "subsolid_features": None,
+            "physician_comment": "",
+            "is_leading": False,
+            "coordZ": float(world[0]), "coordY": float(world[1]), "coordX": float(world[2]),
+            "z_voxel": float(voxel[0]), "y_voxel": float(voxel[1]), "x_voxel": float(voxel[2]),
+        }
+        self._detections["is_leading"] = False
+        self._detections = pd.concat([self._detections, pd.DataFrame([row])], ignore_index=True)
+        self._ensure_candidate_columns()
+        self._current_candidate_id = cid
+        self._update_summary()
+        self._fill_table()
+        self._jump_to_candidate(cid)
+        self._set_status(
+            f"Добавлена карточка {cid} (источник «Добавлен врачом»). "
+            "Заполните подтверждённый размер и тип узелка в карточке.",
+            error=False,
+        )
+        self._evaluate_expert()
+        return cid
 
     # ---------------------------------------------------------------- Просмотр срезов
     def _reset_plane_and_slice(self) -> None:
@@ -1575,22 +1980,27 @@ class DesktopWindow(QMainWindow):
             self.lbl_ticks.setText(self.lbl_ticks.text() + " Внимание: срез почти чёрный — проверьте окно и уровень.")
 
     def _jump_to_candidate(self, candidate_id: str) -> None:
-        if self._volume_zyx is None or self._case is None or self._detections.empty:
+        if self._detections.empty:
             return
         matches = self._detections.index[self._detections["candidate_id"] == candidate_id].tolist()
         if not matches:
             return
         cand = self._detections.loc[matches[0]].to_dict()
         self._current_candidate_id = candidate_id
+        self._load_card(candidate_id)
+        if self._volume_zyx is None or self._case is None:
+            self._highlight_row(candidate_id)
+            return
         meta = self._case.meta
         shape = self._volume_zyx.shape
         slices = candidate_slices([cand], meta, self._plane, shape)
         if slices:
             world = np.array([float(cand["coordZ"]), float(cand["coordY"]), float(cand["coordX"])])
-            voxel = world_to_original_voxel(world, meta)[0]
-            target = int(np.clip(round(voxel[PLANE_AXIS[self._plane]]), 0, shape[PLANE_AXIS[self._plane]] - 1))
-            best = min(slices, key=lambda s: abs(s - target))
-            self.slice_slider.setValue(best)
+            if np.all(np.isfinite(world)):
+                voxel = world_to_original_voxel(world, meta)[0]
+                target = int(np.clip(round(voxel[PLANE_AXIS[self._plane]]), 0, shape[PLANE_AXIS[self._plane]] - 1))
+                best = min(slices, key=lambda s: abs(s - target))
+                self.slice_slider.setValue(best)
         self._highlight_row(candidate_id)
         if self._fullscreen_dialog is not None:
             self._fullscreen_dialog._refresh_candidates()
@@ -1598,38 +2008,87 @@ class DesktopWindow(QMainWindow):
 
     # ---------------------------------------------------------------- Экспертный модуль
     def _expert_inputs(self) -> dict[str, Any]:
+        """Входные данные уровня исследования (один раз на КТ, без дублирования полей карточек)."""
+        confirmed = (
+            int((self._detections["review_status"] == "accepted").sum())
+            if not self._detections.empty else 0
+        )
         return {
-            "nodule_type": self.expert_type.current_code(),
-            "nodule_count": self.expert_count.current_code(),
-            "size_mm": self.expert_size.value() if self.expert_size.value() > 0 else None,
-            "risk_level": self.expert_risk.current_code(),
-            "subsolid_features": self.expert_subsolid.current_code(),
+            "nodule_count": confirmed,
             "age_years": self.expert_age.value() if self.expert_age.value() > 0 else None,
+            "risk_level": self.expert_risk.current_code(),
+            "leading_candidate_id": self._leading_candidate_id(),
             "lung_cancer_screening": self.chk_screening.isChecked(),
             "known_primary_cancer": self.chk_primary.isChecked(),
             "immunocompromised": self.chk_immuno.isChecked(),
+            "review_complete": self.chk_review_complete.isChecked(),
         }
 
+    def _result_signature(self) -> str:
+        """Подпись актуального расчёта: экран и PDF обязаны использовать один результат."""
+        card_keys = (
+            "candidate_id", "source", "review_status", "physician_diameter_mm",
+            "nodule_type", "subsolid_features", "is_leading",
+            "coordX", "coordY", "coordZ",
+        )
+        cards: list[dict[str, Any]] = []
+        if not self._detections.empty:
+            for _, r in self._detections.iterrows():
+                record: dict[str, Any] = {}
+                for key in card_keys:
+                    val = r.get(key)
+                    if val is None or (isinstance(val, float) and not np.isfinite(val)):
+                        val = None
+                    elif hasattr(val, "item"):
+                        val = val.item()
+                    record[key] = val
+                cards.append(record)
+        state = {"cards": cards, "study": self._expert_inputs()}
+        blob = json.dumps(state, ensure_ascii=False, sort_keys=True, default=str).encode("utf-8")
+        return hashlib.sha256(blob).hexdigest()[:12]
+
     def _evaluate_expert(self) -> None:
-        result = evaluate_fleischner(self._expert_inputs())
+        """Пересчитать вывод по актуальным карточкам без повторного запуска DPN-26."""
+        self._ensure_candidate_columns()
+        inputs = self._expert_inputs()
+        result = evaluate_study(
+            cards=self._candidate_records(),
+            age_years=inputs["age_years"],
+            risk_level=inputs["risk_level"],
+            lung_cancer_screening=inputs["lung_cancer_screening"],
+            known_primary_cancer=inputs["known_primary_cancer"],
+            immunocompromised=inputs["immunocompromised"],
+            leading_candidate_id=inputs["leading_candidate_id"],
+            review_complete=inputs["review_complete"],
+        )
         self._expert_result = localize_rule_result(result)
+        self._expert_signature = self._result_signature()
         self._show_expert_result()
+
+    def _on_study_input_changed(self, *_args: Any) -> None:
+        self._evaluate_expert()
 
     def _show_expert_result(self) -> None:
         r = self._expert_result or {}
-        lines = [f"Статус: {r.get('status', '—')}"]
+        lines = [f"Характер вывода: {r.get('conclusion_label', 'Предварительный вывод')}"]
+        lines.append(f"Статус: {r.get('status', '—')}")
         if r.get("raw_status") == "recommendation":
             lines.append(f"Рекомендация: {r.get('recommendation', '')}")
             lines.append(f"Сработавшее правило: {r.get('rule_id', '')} — {r.get('rule_name', '')}")
         else:
             lines.append("Окончательная рекомендация не сформирована.")
         lines.append(f"Объяснение: {r.get('explanation', '')}")
+        if r.get("missing_card_fields"):
+            lines.append("Недостающие поля карточек: " + ", ".join(
+                f"Карточка {m['candidate_id']}: {m['field']}" for m in r["missing_card_fields"]
+            ))
         if r.get("missing_fields"):
             lines.append("Недостающие данные: " + ", ".join(r["missing_fields"]))
         if r.get("warnings"):
             lines.append("Предупреждения: " + "; ".join(r["warnings"]))
         source = r.get("source", {})
         lines.append(f"Источник правил: {source.get('guideline_id', '')}, версия: {source.get('guideline_version', '')}")
+        lines.append(f"Подпись расчёта (экран = PDF): {self._expert_signature}")
         self.txt_expert.setPlainText("\n".join(lines))
 
     # ---------------------------------------------------------------- Отчёт
@@ -1637,7 +2096,10 @@ class DesktopWindow(QMainWindow):
         if self._case is None:
             QMessageBox.information(self, "Отчёт", "Сначала выполните анализ КТ.")
             return
-        expert = self._expert_result or localize_rule_result(evaluate_fleischner(self._expert_inputs()))
+        # Перед выгрузкой всегда пересчитываем вывод: исключаем старую рекомендацию
+        # при новых измерениях. Экран и PDF используют один и тот же результат.
+        self._evaluate_expert()
+        expert = self._expert_result
         study_date = "Не указана"
         try:
             study_date = datetime.fromtimestamp(Path(self._case.source_path).stat().st_mtime).strftime("%d.%m.%Y")
@@ -1655,6 +2117,7 @@ class DesktopWindow(QMainWindow):
             expert_result=expert,
             disclaimer=DISCLAIMER,
             limitations=LIMITATIONS,
+            result_signature=self._expert_signature,
         )
         try:
             pdf = build_report_pdf(payload)

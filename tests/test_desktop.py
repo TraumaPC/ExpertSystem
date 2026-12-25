@@ -215,8 +215,9 @@ def test_rules_and_pdf() -> None:
         generated_at="23.12.2026 12:00:00",
         checkpoint_meta={"checkpoint": "last.pt", "config": "luna16_dpn26.json", "device": "cpu"},
         detections=[{
-            "candidate_id": "c1", "review_status": "accepted", "score": 0.87,
+            "candidate_id": "c1", "source": "DPN-26 (DeepLung)", "review_status": "accepted", "score": 0.87,
             "diameter_mm": 7.2, "physician_diameter_mm": 7.0,
+            "nodule_type": "solid", "subsolid_features": None,
             "coordX": 10.0, "coordY": 20.0, "coordZ": 30.0, "physician_comment": "проверено врачом",
         }],
         expert_inputs={"nodule_type": "solid", "nodule_count": "single", "risk_level": "low", "size_mm": 7.0},
@@ -262,25 +263,26 @@ def test_ui_states() -> None:
     spacing = np.array(list(reversed(image.GetSpacing())))
     world_pt = np.array(list(reversed(image.GetOrigin()))) + np.array([80.0, 200.0, 250.0]) * spacing
     dets = pd.DataFrame([{
-        "candidate_id": "c1", "review_status": "pending", "score": 0.82, "diameter_mm": 6.4,
-        "physician_diameter_mm": 6.4, "physician_comment": "",
+        "candidate_id": "c1", "source": "DPN-26 (DeepLung)", "review_status": "pending",
+        "score": 0.82, "diameter_mm": 6.4, "physician_diameter_mm": None,
+        "nodule_type": None, "subsolid_features": None, "physician_comment": "",
         "coordZ": world_pt[0], "coordY": world_pt[1], "coordX": world_pt[2],
         "z_voxel": 80.0, "y_voxel": 200.0, "x_voxel": 250.0,
     }])
     win._on_analysis_finished(case, dets, {"timing": {"inference_seconds": 12.3}}, {"checkpoint": "last.pt"})
     app.processEvents()
     check("UI: сводка на русском и без диагноза",
-          "Обнаружено кандидатов: 1" in win.lbl_summary.text() and "не проверен" in win.lbl_nn_meta.text()
+          "Обнаружено кандидатов: 1" in win.lbl_summary.text() and "Не проверен" in win.lbl_nn_meta.text()
           and "НЕ вероятность рака" in win.lbl_nn_meta.text())
     check("UI: «Повторить анализ» доступен после завершения", win.btn_repeat.isEnabled() and win.btn_run.isEnabled())
 
     # Правка статуса и размера, переключение срезов и плоскостей.
-    combo = win.table.cellWidget(0, 1)
+    combo = win.table.cellWidget(0, 2)
     combo.setCurrentIndex(1)  # подтверждён
-    win.table.item(0, 4).setText("9.50")
-    win.table.item(0, 6).setText(" Checks OK ")
-    win._on_cell_changed(0, 4)
-    win._on_cell_changed(0, 6)
+    win.table.item(0, 5).setText("9.50")
+    win.table.item(0, 8).setText(" Checks OK ")
+    win._on_cell_changed(0, 5)
+    win._on_cell_changed(0, 8)
     win.slice_slider.setValue(win.slice_slider.maximum())
     win.combo_plane.setCurrentIndex(1)
     app.processEvents()
@@ -307,18 +309,21 @@ def test_ui_states() -> None:
     check("UI: нет параллельного запуска во время анализа", not win.btn_run.isEnabled() and not win.btn_repeat.isEnabled())
     win._set_running(False)
 
-    # Экспертный модуль в UI.
-    win.expert_type.setCurrentIndex(1)
-    win.expert_count.setCurrentIndex(1)
-    win.expert_risk.setCurrentIndex(1)
-    win.expert_size.setValue(7.0)
+    # Экспертный модуль в UI: размер/тип из карточки, риск и возраст один раз на исследование.
+    win._jump_to_candidate("c1")
+    win.card_type.set_current_code("solid")
+    win.card_diameter.setValue(9.5)
+    win._on_card_field_changed()
+    win.expert_risk.set_current_code("low")
     win.expert_age.setValue(55)
-    win._evaluate_expert()
-    check("UI: экспертный вывод на русском", "Рекомендация:" in win.txt_expert.toPlainText() and "gt0014" in win.txt_expert.toPlainText())
-    win.expert_risk.setCurrentIndex(0)
-    win._evaluate_expert()
+    win.chk_review_complete.setChecked(True)
+    check("UI: экспертный вывод из карточки на русском",
+          "Рекомендация:" in win.txt_expert.toPlainText() and "gt0017" in win.txt_expert.toPlainText(),
+          win.txt_expert.toPlainText()[:200])
+    win.expert_risk.set_current_code(None)
     check("UI: при нехватке данных рекомендации нет",
-          "Окончательная рекомендация не сформирована" in win.txt_expert.toPlainText() and "Уровень риска" in win.txt_expert.toPlainText())
+          "Окончательная рекомендация не сформирована" in win.txt_expert.toPlainText()
+          and "Уровень клинического риска" in win.txt_expert.toPlainText())
     from PySide6.QtCore import QSettings
     from app.ui import desktop_app as da2
     old_org, old_app = da2.SETTINGS_ORG, da2.SETTINGS_APP
